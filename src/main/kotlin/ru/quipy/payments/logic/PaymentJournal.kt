@@ -14,7 +14,6 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** Each payment has one sequential chain of commands, from creation through the last retry. */
 @Service
 class PaymentJournal(
     private val store: EventStore,
@@ -32,8 +31,6 @@ class PaymentJournal(
         val committed = CompletableFuture<Unit>()
     }
 
-    // Each admitted payment waits for its commit before submitting another event.
-    // The writer detaches a batch under the lock, then performs JDBC outside it.
     @Synchronized
     private fun append(record: EventRecord): CompletableFuture<Unit> {
         check(!writer.isShutdown) { "Payment journal is closed" }
@@ -70,7 +67,6 @@ class PaymentJournal(
             val event = command(state)
             val transition = aggregate.getStateTransitionFunction(event.name)
             event.version = version + 1
-            // Match the record key and version used by Tiny ES for replay.
             val record = EventRecord(
                 id = "$id-${event.version}",
                 aggregateId = id,

@@ -11,7 +11,6 @@ class JettyConfiguration {
     @Bean
     fun configureConnectors() = JettyServerCustomizer { server ->
         server.connectors.filterIsInstance<ServerConnector>().forEach { connector ->
-            // Before h2c negotiation a burst needs TCP connections, afterwards it needs streams.
             connector.acceptQueueSize = 1_024
             connector.getConnectionFactory(HTTP2CServerConnectionFactory::class.java)?.maxConcurrentStreams = 2_048
         }

@@ -31,7 +31,6 @@ class AdaptivePaymentTimeout(
     private data class Observation(val millis: Long, val censored: Boolean)
     private val observations = ArrayDeque<Observation>()
     private val initialMillis = initialProcessingTime.toMillis().also { require(it > 0) }.toDouble()
-    // Early completions overrepresent fast calls while slow ones are still in flight.
     private val floorMillis = initialMillis * settings.minAverageFactor
     private var estimateMillis = maxOf(floorMillis, initialMillis * settings.headroom)
 

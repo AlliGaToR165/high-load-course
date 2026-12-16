@@ -59,13 +59,11 @@ class PayOrderAdmissionQueue(
         if (accounts.size > 1) accounts.size * 1_000L else 0L
     private val processingTimeReserveMs = ceil(processingBudgetMs * settings.processingTimeReserveFactor).toLong()
     private val providerConcurrency = accounts.minOf { it.parallelRequests }
-    // Every payment visits every account. Only the lowest rate constrains admission.
     private val admissionRate = accounts.minOf { it.rateLimitPerSec }
     private val sustainableRatePerSecond = minOf(
         admissionRate.toDouble(),
         providerConcurrency * 1_000.0 / processingBudgetMs,
     )
-    // Size the pipeline for rate × latency plus headroom, capped by the provider.
     private val processingConcurrency = ceil(
         sustainableRatePerSecond * processingBudgetMs / 1_000 * settings.processingConcurrencyFactor
     ).toInt().coerceIn(1, providerConcurrency)
@@ -152,11 +150,9 @@ class PayOrderAdmissionQueue(
         accountName: String, deadline: Long, processingTimeEstimate: Duration?,
     ) = callWindows.getValue(accountName).acquire(deadline, processingTimeEstimate)
 
-    // All attempts, including retries, share the provider's per-account quota.
     private inner class CallWindow(private val account: PaymentAccountProperties) {
         private val rate = account.rateLimitPerSec
         private val waiting = ArrayDeque<CompletableFuture<Boolean>>()
-        // Reserve 4% of the quota, split between scheduler pauses and transport jitter.
         private val credit = rate / 50
         private val intervalNanos = ceil(TimeUnit.SECONDS.toNanos(1).toDouble() / (rate - 2 * credit)).toLong()
         private val creditNanos = intervalNanos * credit
@@ -198,7 +194,6 @@ class PayOrderAdmissionQueue(
         return maxOf(waves * processingBudgetMs, TimeUnit.NANOSECONDS.toMillis(rateWait))
     }
 
-    // Each time slot can be reused once per second, in the same order as the original starts.
     private fun rateWaitNanos(now: Long, ahead: Int = 0): Long {
         val second = TimeUnit.SECONDS.toNanos(1)
         while (starts.isNotEmpty() && now - starts.first() >= second) starts.removeFirst()
@@ -213,7 +208,6 @@ class PayOrderAdmissionQueue(
         try {
             while (!closed.get()) {
                 val selected = lock.withLock { nextRequest(expired) }
-                // Complete HTTP requests outside the queue lock.
                 expired.forEach { reject(it, "deadline") }
                 expired.clear()
                 selected?.execute()

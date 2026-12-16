@@ -31,7 +31,6 @@ class SlowStartRateLimiter(
     fun tickBlocking() = permits.acquire()
 }
 
-// Advance windows on demand so idle limiters do not keep a timer or thread alive.
 private class WindowPermits(private val rate: Int, private val period: Long, slowStart: Boolean = false) {
     private var start = System.nanoTime()
     private var limit = if (slowStart) 1 else rate

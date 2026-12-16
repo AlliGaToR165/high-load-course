@@ -94,7 +94,6 @@ class PaymentExternalSystemAdapterImpl(
     ): CompletableFuture<Unit> {
         fun attempt(number: Int, previous: Outcome?): CompletableFuture<Unit> {
             val transactionId = UUID.randomUUID()
-            // Persist each submission and its result before deciding whether to retry.
             return payment.update {
                 val started = now()
                 it.logSubmission(true, transactionId, started, Duration.ofMillis(started - paymentStartedAt))
@@ -122,7 +121,6 @@ class PaymentExternalSystemAdapterImpl(
             timeout.isZero -> if (previous == null) requestAverageProcessingTime else retryProcessingTime
             adaptiveTimeout == null -> timeout.plus(responseTimeoutReserve)
             else -> {
-                // An adaptive estimate may shrink to fit the deadline, a fixed timeout must fit in full.
                 val budget = availableMs - responseTimeoutReserve.toMillis()
                 if (budget <= 0) return dropByDeadline("no time left for provider response")
                 minOf(timeout.plus(responseTimeoutReserve), Duration.ofMillis(budget))
@@ -155,7 +153,6 @@ class PaymentExternalSystemAdapterImpl(
         val started = System.nanoTime()
         val exchange = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
         providerInFlight.incrementAndGet()
-        // Apply the deadline to the entire response, including the body. Keep the original future cancellable.
         return exchange.copy().orTimeout(providerTimeoutMs + reserveMs, TimeUnit.MILLISECONDS)
             .handle { response, failure ->
                 providerInFlight.decrementAndGet()

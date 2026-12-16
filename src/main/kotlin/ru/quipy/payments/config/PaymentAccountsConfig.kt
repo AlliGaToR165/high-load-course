@@ -21,7 +21,6 @@ import java.util.concurrent.ForkJoinPool
 @EnableConfigurationProperties(AdaptiveTimeoutSettings::class)
 class PaymentAccountsConfig {
     companion object {
-        // Reuse the h2c connection negotiated during account discovery.
         private val javaClient = HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_2)
             .executor(ForkJoinPool.commonPool())

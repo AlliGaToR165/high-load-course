@@ -2,7 +2,6 @@ package ru.quipy.common.utils
 
 import java.time.Duration
 
-/** Refill on demand, retaining fractional credit between calls. */
 class TokenBucketRateLimiter(
     rate: Long,
     capacity: Long,
