@@ -13,11 +13,13 @@ data class AdaptiveTimeoutSettings(
     val quantile: Double = 0.8,
     val headroom: Double = 1.25,
     val smoothing: Double = 0.1,
+    val minAverageFactor: Double = 0.0,
 ) {
     init {
         require(windowSize > 0 && minSamples in 1..windowSize)
         require(quantile.isFinite() && quantile > 0 && quantile < 1)
         require(headroom.isFinite() && headroom > 1)
+        require(minAverageFactor.isFinite() && minAverageFactor >= 0)
         require(smoothing.isFinite() && smoothing > 0 && smoothing <= 1)
     }
 }
@@ -29,7 +31,9 @@ class AdaptivePaymentTimeout(
     private data class Observation(val millis: Long, val censored: Boolean)
     private val observations = ArrayDeque<Observation>()
     private val initialMillis = initialProcessingTime.toMillis().also { require(it > 0) }.toDouble()
-    private var estimateMillis = initialMillis * settings.headroom
+    // Early completions overrepresent fast calls while slow ones are still in flight.
+    private val floorMillis = initialMillis * settings.minAverageFactor
+    private var estimateMillis = maxOf(floorMillis, initialMillis * settings.headroom)
 
     @Synchronized
     fun timeout(): Duration = Duration.ofMillis(ceil(estimateMillis).toLong().coerceAtLeast(1))
@@ -76,6 +80,6 @@ class AdaptivePaymentTimeout(
         // lower bounds. The caller still clips every attempt to its payment deadline.
         val target = if (quantileMillis != null) quantileMillis.toDouble() * settings.headroom else
             maxOf(initialMillis, sorted.last().millis.toDouble()) * settings.headroom
-        estimateMillis += settings.smoothing * (target - estimateMillis)
+        estimateMillis += settings.smoothing * (maxOf(target, floorMillis) - estimateMillis)
     }
 }

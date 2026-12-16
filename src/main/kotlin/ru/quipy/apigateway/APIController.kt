@@ -9,6 +9,7 @@ import ru.quipy.apigateway.ratelimit.ApiEndpoint
 import ru.quipy.apigateway.ratelimit.PayOrderRequestQueue
 import ru.quipy.apigateway.ratelimit.RateLimited
 import ru.quipy.orders.repository.OrderRepository
+import ru.quipy.payments.api.newPaymentId
 import ru.quipy.payments.logic.OrderPayer
 import java.util.*
 
@@ -66,7 +67,7 @@ class APIController(
     @RateLimited(ApiEndpoint.PAY_ORDER)
     fun payOrder(@PathVariable orderId: UUID, @RequestParam deadline: Long): DeferredResult<PaymentSubmissionDto> {
         return payOrderRequestQueue.submit(deadline) { onFinished ->
-            val paymentId = UUID.randomUUID()
+            val paymentId = newPaymentId()
             val order = orderRepository.findById(orderId)?.let {
                 orderRepository.save(it.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
                 it

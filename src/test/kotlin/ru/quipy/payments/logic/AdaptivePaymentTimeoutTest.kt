@@ -59,7 +59,18 @@ class AdaptivePaymentTimeoutTest {
     }
 
     @Test
+    fun `fast completions at startup cannot undercut the configured floor`() {
+        val estimator = AdaptivePaymentTimeout(Duration.ofSeconds(10), AdaptiveTimeoutSettings(minAverageFactor = 2.2))
+        assertEquals(22_000, estimator.timeout().toMillis())
+        repeat(300) { estimator.observe(10, false) }
+        assertEquals(22_000, estimator.timeout().toMillis())
+        repeat(300) { estimator.observe(25_000, false) }
+        assertTrue(estimator.timeout().toMillis() > 25_000)
+    }
+
+    @Test
     fun `invalid policy is rejected`() {
+        assertThrows(IllegalArgumentException::class.java) { AdaptiveTimeoutSettings(minAverageFactor = -0.5) }
         assertThrows(IllegalArgumentException::class.java) { AdaptiveTimeoutSettings(quantile = 1.0) }
         assertThrows(IllegalArgumentException::class.java) { AdaptiveTimeoutSettings(windowSize = 10, minSamples = 20) }
         assertThrows(IllegalArgumentException::class.java) { AdaptiveTimeoutSettings(headroom = Double.NaN) }

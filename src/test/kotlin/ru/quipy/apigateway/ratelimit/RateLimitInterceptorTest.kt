@@ -9,8 +9,26 @@ import org.springframework.mock.web.MockHttpServletRequest
 import org.springframework.mock.web.MockHttpServletResponse
 import org.springframework.web.method.HandlerMethod
 import ru.quipy.common.utils.RateLimiter
+import ru.quipy.common.utils.TokenBucketRateLimiter
+import java.time.Duration
 
 class RateLimitInterceptorTest {
+    @Test
+    fun `order bursts are bounded and replenish at the sustained rate`() {
+        var nanos = 0L
+        val limiter = TokenBucketRateLimiter(1_000, 2_000, Duration.ofSeconds(1)) { nanos }
+        repeat(2_000) { assertTrue(limiter.tick()) }
+        assertFalse(limiter.tick())
+        nanos += 500_000
+        assertFalse(limiter.tick())
+        nanos += 500_000
+        assertTrue(limiter.tick())
+        assertFalse(limiter.tick())
+        nanos += 10_000_000_000
+        repeat(2_000) { assertTrue(limiter.tick()) }
+        assertFalse(limiter.tick())
+    }
+
     @Test
     fun `request is passed when endpoint has available permit`() {
         val interceptor = RateLimitInterceptor(

@@ -3,13 +3,13 @@ package ru.quipy.payments.config
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import ru.quipy.apigateway.ratelimit.PaymentCallAdmission
-import ru.quipy.core.EventSourcingService
-import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
 import java.net.URI
 import java.net.http.HttpClient
@@ -23,7 +23,11 @@ import java.time.Duration
 @EnableConfigurationProperties(AdaptiveTimeoutSettings::class)
 class PaymentAccountsConfig {
     companion object {
-        private val javaClient = HttpClient.newBuilder().build()
+        // Reuse the h2c connection negotiated during account discovery.
+        private val javaClient = HttpClient.newBuilder()
+            .executor(Dispatchers.Default.asExecutor())
+            .connectTimeout(Duration.ofSeconds(5))
+            .build()
         private val mapper = ObjectMapper().registerKotlinModule().registerModules(JavaTimeModule())
     }
 
@@ -60,7 +64,6 @@ class PaymentAccountsConfig {
 
     @Bean
     fun accountAdapters(
-        paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         paymentAccountProperties: List<PaymentAccountProperties>,
         paymentCallAdmission: PaymentCallAdmission,
         @Value("\${payment.retry.max-attempts}") maxAttempts: Int,
@@ -73,7 +76,6 @@ class PaymentAccountsConfig {
         return paymentAccountProperties.map {
             PaymentExternalSystemAdapterImpl(
                 it,
-                paymentService,
                 paymentProviderHostPort,
                 token,
                 paymentCallAdmission,
@@ -83,6 +85,7 @@ class PaymentAccountsConfig {
                 attemptTimeout,
                 responseTimeoutReserve,
                 adaptiveSettings,
+                javaClient,
             )
         }
     }

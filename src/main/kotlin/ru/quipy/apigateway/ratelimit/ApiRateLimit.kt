@@ -16,6 +16,7 @@ import org.springframework.web.servlet.config.annotation.InterceptorRegistry
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer
 import ru.quipy.common.utils.RateLimiter
 import ru.quipy.common.utils.SlidingWindowRateLimiter
+import ru.quipy.common.utils.TokenBucketRateLimiter
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 
@@ -35,6 +36,7 @@ class EndpointRateLimitProperties {
     var rate: Long = 100
     var window: Duration = Duration.ofSeconds(1)
     var retryAfter: Duration = Duration.ofSeconds(1)
+    var burstWindows: Int = 0
 }
 
 @ConfigurationProperties(prefix = "api.rate-limit")
@@ -147,12 +149,17 @@ class ApiRateLimitConfiguration {
             "Retry-After must be a positive whole number of seconds"
         }
 
+        require(burstWindows >= 0)
         val configuredRate = rate
         val configuredWindow = window
         val configuredRetryAfterSeconds = retryAfter.seconds
         return { _: RateLimitKey ->
             ConfiguredEndpointRateLimiter(
-                SlidingWindowRateLimiter(configuredRate, configuredWindow),
+                if (burstWindows > 0) {
+                    TokenBucketRateLimiter(configuredRate, Math.multiplyExact(configuredRate, burstWindows.toLong()), configuredWindow)
+                } else {
+                    SlidingWindowRateLimiter(configuredRate, configuredWindow)
+                },
                 configuredRetryAfterSeconds,
             )
         }

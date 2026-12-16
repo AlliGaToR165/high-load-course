@@ -1,6 +1,7 @@
 package ru.quipy.payments.logic
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.runBlocking
 import io.micrometer.core.instrument.Metrics
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -11,13 +12,12 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 import org.mockito.Mockito
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.springframework.web.util.UriComponentsBuilder
 import ru.quipy.apigateway.ratelimit.PaymentCallAdmission
 import ru.quipy.apigateway.ratelimit.PayOrderAdmissionQueue
 import ru.quipy.apigateway.ratelimit.PayOrderAdmissionProperties
 import ru.quipy.core.BasicAggregateRegistry
 import ru.quipy.core.EventSourcingProperties
-import ru.quipy.core.EventSourcingService
 import ru.quipy.database.EventStore
 import ru.quipy.domain.EventRecord
 import ru.quipy.mapper.JsonEventMapper
@@ -401,10 +401,10 @@ class PaymentExternalSystemAdapterTest {
             this.executor = this@Fixture.executor
             createContext("/external/process") { exchange ->
                 try {
-                    val url = "http://localhost${exchange.requestURI}".toHttpUrl()
-                    requests.add(url.queryParameterNames.associateWith { url.queryParameter(it).orEmpty() })
+                    val query = UriComponentsBuilder.fromUri(exchange.requestURI).build().queryParams.toSingleValueMap()
+                    requests.add(query)
                     var reply = responses.poll() ?: Reply()
-                    val providerTimeoutMs = Duration.parse(url.queryParameter("timeout")).toMillis()
+                    val providerTimeoutMs = Duration.parse(query.getValue("timeout")).toMillis()
                     if (reply.respectProviderTimeout && reply.delayMs > providerTimeoutMs) {
                         reply = reply.copy(status = 408, result = false, message = "Timeout", delayMs = providerTimeoutMs)
                     }
@@ -434,10 +434,8 @@ class PaymentExternalSystemAdapterTest {
         private val records = mutableListOf<EventRecord>()
         private val store = Mockito.mock(EventStore::class.java) { invocation ->
             when (invocation.method.name) {
-                "findEventRecordsWithAggregateVersionGraterThan" ->
-                    records.filter { it.aggregateVersion > invocation.getArgument<Long>(2) }
-                "insertEventRecord" -> {
-                    val record = invocation.getArgument<EventRecord>(1)
+                "insertEventRecords" -> {
+                    val record = invocation.getArgument<List<EventRecord>>(1).single()
                     if (failProcessingWrite && record.eventTitle == "PAYMENT_PROCESSED_EVENT") error("Event store unavailable")
                     records.add(record)
                     null
@@ -445,21 +443,21 @@ class PaymentExternalSystemAdapterTest {
                 else -> Mockito.RETURNS_DEFAULTS.answer(invocation)
             }
         }
-        private val payments = EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>(
-            PaymentAggregate::class, registry, mapper,
+        private val journal = PaymentJournal(
+            store, registry, mapper,
             Mockito.mock(EventSourcingProperties::class.java).apply {
                 Mockito.`when`(snapshotFrequency).thenReturn(100)
                 Mockito.`when`(spinLockMaxAttempts).thenReturn(3)
-            }, store,
-        ).also { service -> service.create { it.create(paymentId, UUID.randomUUID(), 100) } }
+            },
+        )
+        private val payment = runBlocking { journal.create(paymentId, UUID.randomUUID(), 100) }
 
         private val adapter = PaymentExternalSystemAdapterImpl(
             account,
-            payments,
             "127.0.0.1:${server.address.port}",
             "test-token",
             object : PaymentCallAdmission {
-                override fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration?): Boolean {
+                override suspend fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration?): Boolean {
                     processingTimeEstimates.add(processingTimeEstimate)
                     val allowed = allowPermit(++permits) && (admission?.awaitCall(accountName, deadline, processingTimeEstimate) ?: true)
                     if (allowed) permitTimes.add(System.nanoTime())
@@ -474,12 +472,13 @@ class PaymentExternalSystemAdapterTest {
             adaptiveSettings,
         )
 
-        fun pay(budgetMs: Long = 3_500) {
+        fun pay(budgetMs: Long = 3_500) = runBlocking {
             val startedAt = now()
-            adapter.performPaymentAsync(paymentId, 100, startedAt, startedAt + budgetMs)
+            adapter.performPaymentAsync(payment, startedAt, startedAt + budgetMs)
         }
 
         override fun close() {
+            journal.close()
             admission?.close()
             server.stop(0)
             executor.shutdownNow()

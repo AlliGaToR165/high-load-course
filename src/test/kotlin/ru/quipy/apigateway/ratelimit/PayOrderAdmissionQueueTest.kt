@@ -1,5 +1,6 @@
 package ru.quipy.apigateway.ratelimit
 
+import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -14,7 +15,48 @@ import java.util.concurrent.TimeUnit
 
 class PayOrderAdmissionQueueTest {
     @Test
-    fun `rate admission uses the supplied retry estimate`() {
+    fun `a full batch can start without a worker thread for each payment`() {
+        val account = account(parallelRequests = 20_000, rateLimitPerSec = 1_100, processingTime = Duration.ofSeconds(10))
+        val releases = CopyOnWriteArrayList<() -> Unit>()
+        queue(account, maxQueueSize = 2_000).use { queue ->
+            val deadline = System.currentTimeMillis() + 50_000
+            val results = List(1_000) { i ->
+                queue.submit(deadline) { finish ->
+                    releases.add(finish)
+                    i
+                }
+            }
+            results.forEachIndexed { index, result -> assertEquals(index, awaitResult(result)) }
+            assertEquals(1_000, releases.size)
+            releases.forEach { it() }
+        }
+    }
+
+    @Test
+    fun `a later request with a shorter deadline expires behind a blocked head`() {
+        val account = account(parallelRequests = 1, rateLimitPerSec = 10, processingTime = Duration.ofMillis(50))
+        queue(account).use { queue ->
+            val now = System.currentTimeMillis()
+            lateinit var release: () -> Unit
+            awaitResult(queue.submit(now + 5_000) { finish ->
+                release = finish
+                "first"
+            })
+            val head = queue.submit(now + 5_000) { finish ->
+                finish()
+                "head"
+            }
+            val short = queue.submit<String>(now + 600) { error("must expire") }
+            assertFalse(short.hasResult())
+            assertEquals(429, (awaitResult(short) as ResponseEntity<*>).statusCode.value())
+            assertFalse(head.hasResult())
+            release()
+            assertEquals("head", awaitResult(head))
+        }
+    }
+
+    @Test
+    fun `rate admission uses the supplied retry estimate`() = runBlocking {
         val queue = queue(account(parallelRequests = 50, rateLimitPerSec = 10, processingTime = Duration.ofMillis(700)))
         try {
             val deadline = System.currentTimeMillis() + 600
@@ -26,7 +68,7 @@ class PayOrderAdmissionQueueTest {
     }
 
     @Test
-    fun `calls reserve the account average processing time`() {
+    fun `calls reserve the account average processing time`() = runBlocking {
         val queue = queue(account(parallelRequests = 50, rateLimitPerSec = 10, processingTime = Duration.ofMillis(700)))
         try {
             assertFalse(queue.awaitCall("acc-5", System.currentTimeMillis() + 500))
@@ -166,7 +208,7 @@ class PayOrderAdmissionQueueTest {
     }
 
     @Test
-    fun `actual calls to the same account keep their rolling rate limit`() {
+    fun `actual calls to the same account keep their rolling rate limit`() = runBlocking {
         val firstAccount = account(parallelRequests = 2, rateLimitPerSec = 1, processingTime = Duration.ofMillis(100))
         val queue = queue(firstAccount, firstAccount.copy(accountName = "acc-6"))
         try {

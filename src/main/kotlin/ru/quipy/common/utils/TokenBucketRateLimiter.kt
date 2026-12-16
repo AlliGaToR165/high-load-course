@@ -1,53 +1,30 @@
 package ru.quipy.common.utils
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import org.slf4j.Logger
-import org.slf4j.LoggerFactory
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import java.time.Duration
 
+/** Refill on demand, retaining fractional credit between calls. */
 class TokenBucketRateLimiter(
-    private val rate: Int,
-    private val bucketMaxCapacity: Int,
-    private val window: Long,
-    private val timeUnit: TimeUnit = TimeUnit.MINUTES,
-): RateLimiter {
-    companion object {
-        private val logger: Logger = LoggerFactory.getLogger(TokenBucketRateLimiter::class.java)
+    rate: Long,
+    capacity: Long,
+    window: Duration,
+    private val nanoTime: () -> Long = System::nanoTime,
+) : RateLimiter {
+    private val capacity = capacity.toDouble()
+    private val tokensPerNano = rate.toDouble() / window.toNanos()
+    private var tokens = this.capacity
+    private var updatedAt = nanoTime()
+
+    init {
+        require(rate > 0 && capacity > 0 && window.toNanos() > 0)
     }
 
-    private val rateLimiterScope = CoroutineScope(Executors.newSingleThreadExecutor().asCoroutineDispatcher())
-
-    private var bucket: AtomicInteger = AtomicInteger(0)
-    private var start = System.currentTimeMillis()
-    private var nextExpectedWakeUp = start + timeUnit.toMillis(window)
-
-    private val releaseJob = rateLimiterScope.launch {
-        while (true) {
-            start = System.currentTimeMillis()
-            nextExpectedWakeUp = start + timeUnit.toMillis(window)
-
-            bucket.get().let { cur ->
-                bucket.addAndGet(if (cur + rate > bucketMaxCapacity) bucketMaxCapacity - cur else rate)
-            }
-            delay(nextExpectedWakeUp - System.currentTimeMillis())
-        }
-    }.invokeOnCompletion { th -> if (th != null) logger.error("Rate limiter release job completed", th) }
-
+    @Synchronized
     override fun tick(): Boolean {
-        while (true) {
-            val tokensAvailable = bucket.get()
-            if (tokensAvailable <= 0) {
-                return false
-            }
-            val res = bucket.compareAndSet(tokensAvailable, tokensAvailable - 1)
-            if (res) {
-                return true
-            }
-        }
+        val now = nanoTime()
+        tokens = minOf(capacity, tokens + (now - updatedAt) * tokensPerNano)
+        updatedAt = now
+        if (tokens < 1.0) return false
+        tokens -= 1.0
+        return true
     }
 }
