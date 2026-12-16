@@ -11,13 +11,11 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 import org.mockito.Mockito
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.springframework.web.util.UriComponentsBuilder
 import ru.quipy.apigateway.ratelimit.PaymentCallAdmission
 import ru.quipy.apigateway.ratelimit.PayOrderAdmissionQueue
 import ru.quipy.apigateway.ratelimit.PayOrderAdmissionProperties
 import ru.quipy.core.BasicAggregateRegistry
-import ru.quipy.core.EventSourcingProperties
-import ru.quipy.core.EventSourcingService
 import ru.quipy.database.EventStore
 import ru.quipy.domain.EventRecord
 import ru.quipy.mapper.JsonEventMapper
@@ -30,7 +28,9 @@ import java.time.Duration
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -220,7 +220,8 @@ class PaymentExternalSystemAdapterTest {
     @Test
     fun `failure to persist a successful payment does not cause another charge`() = Fixture().use { f ->
         f.failProcessingWrite = true
-        assertThrows(IllegalStateException::class.java) { f.pay() }
+        val failure = assertThrows(ExecutionException::class.java) { f.pay() }
+        assertInstanceOf(IllegalStateException::class.java, failure.cause)
         assertEquals(1, f.requests.size)
     }
 
@@ -401,10 +402,10 @@ class PaymentExternalSystemAdapterTest {
             this.executor = this@Fixture.executor
             createContext("/external/process") { exchange ->
                 try {
-                    val url = "http://localhost${exchange.requestURI}".toHttpUrl()
-                    requests.add(url.queryParameterNames.associateWith { url.queryParameter(it).orEmpty() })
+                    val query = UriComponentsBuilder.fromUri(exchange.requestURI).build().queryParams.toSingleValueMap()
+                    requests.add(query)
                     var reply = responses.poll() ?: Reply()
-                    val providerTimeoutMs = Duration.parse(url.queryParameter("timeout")).toMillis()
+                    val providerTimeoutMs = Duration.parse(query.getValue("timeout")).toMillis()
                     if (reply.respectProviderTimeout && reply.delayMs > providerTimeoutMs) {
                         reply = reply.copy(status = 408, result = false, message = "Timeout", delayMs = providerTimeoutMs)
                     }
@@ -434,10 +435,8 @@ class PaymentExternalSystemAdapterTest {
         private val records = mutableListOf<EventRecord>()
         private val store = Mockito.mock(EventStore::class.java) { invocation ->
             when (invocation.method.name) {
-                "findEventRecordsWithAggregateVersionGraterThan" ->
-                    records.filter { it.aggregateVersion > invocation.getArgument<Long>(2) }
-                "insertEventRecord" -> {
-                    val record = invocation.getArgument<EventRecord>(1)
+                "insertEventRecords" -> {
+                    val record = invocation.getArgument<List<EventRecord>>(1).single()
                     if (failProcessingWrite && record.eventTitle == "PAYMENT_PROCESSED_EVENT") error("Event store unavailable")
                     records.add(record)
                     null
@@ -445,25 +444,23 @@ class PaymentExternalSystemAdapterTest {
                 else -> Mockito.RETURNS_DEFAULTS.answer(invocation)
             }
         }
-        private val payments = EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>(
-            PaymentAggregate::class, registry, mapper,
-            Mockito.mock(EventSourcingProperties::class.java).apply {
-                Mockito.`when`(snapshotFrequency).thenReturn(100)
-                Mockito.`when`(spinLockMaxAttempts).thenReturn(3)
-            }, store,
-        ).also { service -> service.create { it.create(paymentId, UUID.randomUUID(), 100) } }
+        private val journal = PaymentJournal(store, registry, mapper)
+        private val payment = journal.create(paymentId, UUID.randomUUID(), 100).get(5, TimeUnit.SECONDS)
 
         private val adapter = PaymentExternalSystemAdapterImpl(
             account,
-            payments,
             "127.0.0.1:${server.address.port}",
             "test-token",
             object : PaymentCallAdmission {
-                override fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration?): Boolean {
+                override fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration?): CompletableFuture<Boolean> {
                     processingTimeEstimates.add(processingTimeEstimate)
-                    val allowed = allowPermit(++permits) && (admission?.awaitCall(accountName, deadline, processingTimeEstimate) ?: true)
-                    if (allowed) permitTimes.add(System.nanoTime())
-                    return allowed
+                    if (!allowPermit(++permits)) return CompletableFuture.completedFuture(false)
+                    val permit = admission?.awaitCall(accountName, deadline, processingTimeEstimate)
+                        ?: CompletableFuture.completedFuture(true)
+                    return permit.thenApply { allowed ->
+                        if (allowed) permitTimes.add(System.nanoTime())
+                        allowed
+                    }
                 }
             },
             maxAttempts,
@@ -476,10 +473,11 @@ class PaymentExternalSystemAdapterTest {
 
         fun pay(budgetMs: Long = 3_500) {
             val startedAt = now()
-            adapter.performPaymentAsync(paymentId, 100, startedAt, startedAt + budgetMs)
+            adapter.performPaymentAsync(payment, startedAt, startedAt + budgetMs).get(6, TimeUnit.SECONDS)
         }
 
         override fun close() {
+            journal.close()
             admission?.close()
             server.stop(0)
             executor.shutdownNow()

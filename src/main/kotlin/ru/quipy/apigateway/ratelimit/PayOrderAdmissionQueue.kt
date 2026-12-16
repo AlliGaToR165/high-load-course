@@ -1,7 +1,7 @@
 package ru.quipy.apigateway.ratelimit
 
-import jakarta.annotation.PreDestroy
 import io.micrometer.core.instrument.Metrics
+import jakarta.annotation.PreDestroy
 import org.springframework.boot.context.properties.ConfigurationProperties
 import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Configuration
@@ -11,12 +11,10 @@ import org.springframework.http.ResponseEntity
 import org.springframework.stereotype.Component
 import org.springframework.web.context.request.async.DeferredResult
 import ru.quipy.common.utils.NamedThreadFactory
-import ru.quipy.payments.logic.OrderPayer
 import ru.quipy.payments.logic.PaymentAccountProperties
 import java.time.Duration
-import java.util.ArrayDeque
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -42,7 +40,7 @@ interface PayOrderRequestQueue {
 }
 
 interface PaymentCallAdmission {
-    fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration? = null): Boolean
+    fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration? = null): CompletableFuture<Boolean>
 }
 
 @Component
@@ -57,25 +55,28 @@ class PayOrderAdmissionQueue(
             "Payment account limits and processing times must be positive"
         }
     }
-    private val accountsByName = accounts.associateBy { it.accountName }
     private val processingBudgetMs = accounts.sumOf { it.averageProcessingTime.toMillis() } +
         if (accounts.size > 1) accounts.size * 1_000L else 0L
     private val processingTimeReserveMs = ceil(processingBudgetMs * settings.processingTimeReserveFactor).toLong()
-    private val providerConcurrency = minOf(OrderPayer.PAYMENT_WORKER_COUNT, accounts.minOf { it.parallelRequests })
-    private val processingConcurrency = ceil(providerConcurrency * settings.processingConcurrencyFactor).toInt()
-        .coerceIn(providerConcurrency, maxOf(providerConcurrency, OrderPayer.PAYMENT_WORKER_COUNT))
-    private val sustainableRatePerSecond = accounts.minOf { account ->
-        minOf(account.rateLimitPerSec.toDouble(), account.parallelRequests * 1_000.0 / processingBudgetMs)
-    }.coerceAtMost(providerConcurrency * 1_000.0 / processingBudgetMs)
-    private val rateWindows = accounts.associate { it.accountName to ArrayDeque<Long>() }
-    private val actualCallWindows = accounts.associate { it.accountName to ArrayDeque<Long>() }
+    private val providerConcurrency = accounts.minOf { it.parallelRequests }
+    private val admissionRate = accounts.minOf { it.rateLimitPerSec }
+    private val sustainableRatePerSecond = minOf(
+        admissionRate.toDouble(),
+        providerConcurrency * 1_000.0 / processingBudgetMs,
+    )
+    private val processingConcurrency = ceil(
+        sustainableRatePerSecond * processingBudgetMs / 1_000 * settings.processingConcurrencyFactor
+    ).toInt().coerceIn(1, providerConcurrency)
+    private val starts = ArrayDeque<Long>()
+    private val permits = Executors.newSingleThreadScheduledExecutor(NamedThreadFactory("payment-permits"))
+    private val callWindows = accounts.associate { it.accountName to CallWindow(it) }
     private val retrySlotIntervalNanos = ceil(TimeUnit.SECONDS.toNanos(1) / sustainableRatePerSecond).toLong().coerceAtLeast(1)
     private val lock = ReentrantLock()
     private val changed = lock.newCondition()
     private val requests = ArrayDeque<QueuedRequest>()
+    private var nextExpiryMs = Long.MAX_VALUE
     private var nextRetrySlotNanos = 0L
     private val dispatcher = Executors.newSingleThreadExecutor(NamedThreadFactory("pay-order-admission"))
-    private val handoff = Executors.newFixedThreadPool(processingConcurrency, NamedThreadFactory("pay-order-handoff"))
     private val inFlight = AtomicInteger(0)
     private val closed = AtomicBoolean(false)
     private val rejectedByCapacity = Metrics.counter("payment_admission_rejected", "reason", "capacity")
@@ -107,7 +108,8 @@ class PayOrderAdmissionQueue(
         val nowMs = System.currentTimeMillis()
         val safetyMarginMs = ceil((deadline - nowMs).coerceAtLeast(0).toDouble() * settings.safetyMarginFactor).toLong()
         val result = DeferredResult<T>((deadline - nowMs).coerceAtLeast(1))
-        val request = QueuedRequest(deadline, safetyMarginMs, {
+        val expiresAt = deadline - safetyMarginMs - processingTimeReserveMs
+        val request = QueuedRequest(expiresAt, {
             val released = AtomicBoolean(false)
             val onFinished = {
                 if (released.compareAndSet(false, true)) releaseSlot()
@@ -125,15 +127,16 @@ class PayOrderAdmissionQueue(
         result.onTimeout { cancelRequest(request, true) }
         result.onCompletion { cancelRequest(request, false) }
 
-        val admissionNowMs = System.currentTimeMillis()
         val rejectionReason = lock.withLock {
+            val availableMs = expiresAt - System.currentTimeMillis()
             when {
                 closed.get() -> "capacity"
-                !hasProcessingTime(deadline, admissionNowMs, safetyMarginMs) -> "deadline"
+                availableMs <= 0 -> "deadline"
                 requests.size >= settings.maxQueueSize -> "capacity"
-                !canAdmit(deadline, admissionNowMs, safetyMarginMs, System.nanoTime()) -> "deadline"
+                predictedWaitMs() > availableMs -> "deadline"
                 else -> {
                     requests.addLast(request)
+                    nextExpiryMs = minOf(nextExpiryMs, expiresAt)
                     changed.signal()
                     null
                 }
@@ -143,136 +146,108 @@ class PayOrderAdmissionQueue(
         return result
     }
 
-    override fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration?): Boolean {
-        val account = accountsByName.getValue(accountName)
-        val processingTime = processingTimeEstimate ?: account.averageProcessingTime
-        val timestamps = actualCallWindows.getValue(accountName)
-        try {
-            lock.withLock {
-                while (!closed.get()) {
-                    val remainingMs = deadline - System.currentTimeMillis() - processingTime.toMillis()
-                    if (remainingMs <= 0) return false
+    override fun awaitCall(
+        accountName: String, deadline: Long, processingTimeEstimate: Duration?,
+    ) = callWindows.getValue(accountName).acquire(deadline, processingTimeEstimate)
 
-                    val nowNanos = System.nanoTime()
-                    while (timestamps.isNotEmpty() && nowNanos - timestamps.first >= TimeUnit.SECONDS.toNanos(1)) {
-                        timestamps.removeFirst()
-                    }
-                    if (timestamps.size < account.rateLimitPerSec) {
-                        timestamps.addLast(nowNanos)
-                        return true
-                    }
+    private inner class CallWindow(private val account: PaymentAccountProperties) {
+        private val rate = account.rateLimitPerSec
+        private val waiting = ArrayDeque<CompletableFuture<Boolean>>()
+        private val credit = rate / 50
+        private val intervalNanos = ceil(TimeUnit.SECONDS.toNanos(1).toDouble() / (rate - 2 * credit)).toLong()
+        private val creditNanos = intervalNanos * credit
+        private var nextStart = System.nanoTime()
 
-                    val nextPermitNanos = timestamps.first + TimeUnit.SECONDS.toNanos(1) - nowNanos
-                    changed.awaitNanos(minOf(nextPermitNanos, TimeUnit.MILLISECONDS.toNanos(remainingMs)))
+        @Synchronized
+        fun acquire(deadline: Long, estimate: Duration?): CompletableFuture<Boolean> {
+            val remaining = deadline - System.currentTimeMillis() - (estimate ?: account.averageProcessingTime).toMillis()
+            if (remaining <= 0 || closed.get()) return CompletableFuture.completedFuture(false)
+            val permit = CompletableFuture<Boolean>().completeOnTimeout(false, remaining, TimeUnit.MILLISECONDS)
+            waiting.addLast(permit)
+            if (waiting.size == 1) permits.execute(::grant)
+            return permit
+        }
+
+        @Synchronized
+        private fun grant() {
+            while (waiting.isNotEmpty() && !closed.get()) {
+                val now = System.nanoTime()
+                if (nextStart > now) {
+                    permits.schedule(::grant, nextStart - now, TimeUnit.NANOSECONDS)
+                    return
+                }
+                if (waiting.removeFirst().complete(true)) {
+                    nextStart = maxOf(nextStart, now - creditNanos) + intervalNanos
                 }
             }
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
         }
-        return false
+
+        @Synchronized
+        fun close() {
+            while (waiting.isNotEmpty()) waiting.removeFirst().complete(false)
+        }
     }
 
-    private fun canAdmit(deadline: Long, nowMs: Long, safetyMarginMs: Long, nowNanos: Long): Boolean {
-        expireRateWindows(nowNanos)
-        val ahead = requests.size
-        val freeSlots = providerConcurrency - inFlight.get()
-        val concurrencyWaves = if (ahead < freeSlots) 0 else
-            (ahead + 1 - freeSlots + providerConcurrency - 1) / providerConcurrency
-        val concurrencyWaitMs = concurrencyWaves.toLong() * processingBudgetMs
-        val rateWaitMs = accounts.maxOf { account ->
-            val timestamps = rateWindows.getValue(account.accountName)
-            val rate = account.rateLimitPerSec
-            val permit = ahead + 1 - (rate - timestamps.size)
-            if (permit <= 0) 0L else {
-                val index = (permit - 1) % rate
-                val cycles = (permit - 1) / rate + 1
-                val stampNanos = if (index < timestamps.size) timestamps.elementAt(index) else nowNanos
-                TimeUnit.NANOSECONDS.toMillis((stampNanos + cycles * TimeUnit.SECONDS.toNanos(1) - nowNanos).coerceAtLeast(0))
-            }
-        }
-        val predictedWaitMs = maxOf(concurrencyWaitMs, rateWaitMs)
-        return predictedWaitMs + processingTimeReserveMs + safetyMarginMs <= deadline - nowMs
+    private fun predictedWaitMs(): Long {
+        val waves = (inFlight.get() + requests.size) / processingConcurrency
+        val rateWait = rateWaitNanos(System.nanoTime(), requests.size)
+        return maxOf(waves * processingBudgetMs, TimeUnit.NANOSECONDS.toMillis(rateWait))
+    }
+
+    private fun rateWaitNanos(now: Long, ahead: Int = 0): Long {
+        val second = TimeUnit.SECONDS.toNanos(1)
+        while (starts.isNotEmpty() && now - starts.first() >= second) starts.removeFirst()
+        val position = starts.size + ahead
+        if (position < admissionRate) return 0
+        val slot = starts.getOrNull(position % admissionRate) ?: now
+        return (position / admissionRate) * second - (now - slot)
     }
 
     private fun dispatchRequests() {
+        val expired = mutableListOf<QueuedRequest>()
         try {
             while (!closed.get()) {
-                val expired = mutableListOf<QueuedRequest>()
-                var selected: QueuedRequest? = null
-                lock.withLock {
-                    while (!closed.get() && selected == null && expired.isEmpty()) {
-                        val nowMs = System.currentTimeMillis()
-                        val iterator = requests.iterator()
-                        while (iterator.hasNext()) {
-                            val request = iterator.next()
-                            if (!request.isPending()) {
-                                iterator.remove()
-                            } else if (!hasProcessingTime(request.deadline, nowMs, request.safetyMarginMs)) {
-                                iterator.remove()
-                                expired.add(request)
-                            }
-                        }
-
-                        val nowNanos = System.nanoTime()
-                        if (expired.isEmpty() && requests.isNotEmpty() && canStart(nowNanos)) {
-                            val request = requests.removeFirst()
-                            if (request.markDispatched()) {
-                                reserveSlot(nowNanos)
-                                queueWait.record(nowNanos - request.enqueuedAtNanos, TimeUnit.NANOSECONDS)
-                                selected = request
-                            }
-                        }
-                        if (selected == null && expired.isEmpty() && !closed.get()) {
-                            changed.awaitNanos(nextDispatchCheckNanos(System.nanoTime()))
-                        }
-                    }
-                }
+                val selected = lock.withLock { nextRequest(expired) }
                 expired.forEach { reject(it, "deadline") }
-                selected?.let { request ->
-                    try {
-                        handoff.execute(request::execute)
-                    } catch (_: RejectedExecutionException) {
-                        reject(request, "capacity")
-                    }
-                }
+                expired.clear()
+                selected?.execute()
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
     }
 
-    private fun hasProcessingTime(deadline: Long, nowMs: Long, safetyMarginMs: Long): Boolean =
-        deadline - nowMs > processingTimeReserveMs + safetyMarginMs
-
-    private fun canStart(nowNanos: Long): Boolean {
-        if (inFlight.get() >= processingConcurrency) return false
-        expireRateWindows(nowNanos)
-        return accounts.all { rateWindows.getValue(it.accountName).size < it.rateLimitPerSec }
-    }
-
-    private fun nextDispatchCheckNanos(nowNanos: Long): Long {
-        val maxWaitNanos = TimeUnit.MILLISECONDS.toNanos(10)
-        if (requests.isEmpty() || inFlight.get() >= processingConcurrency) return maxWaitNanos
-        val permitNanos = accounts.maxOf { account ->
-            val timestamps = rateWindows.getValue(account.accountName)
-            if (timestamps.size < account.rateLimitPerSec) 0L
-            else timestamps.first + TimeUnit.SECONDS.toNanos(1) - nowNanos
-        }
-        return permitNanos.coerceIn(1, maxWaitNanos)
-    }
-
-    private fun expireRateWindows(nowNanos: Long) {
-        accounts.forEach { account ->
-            val timestamps = rateWindows.getValue(account.accountName)
-            while (timestamps.isNotEmpty() && nowNanos - timestamps.first >= TimeUnit.SECONDS.toNanos(1)) {
-                timestamps.removeFirst()
+    private fun nextRequest(expired: MutableList<QueuedRequest>): QueuedRequest? {
+        while (!closed.get()) {
+            if (requests.isEmpty()) {
+                changed.await()
+                continue
             }
-        }
-    }
+            val nowMs = System.currentTimeMillis()
+            if (nowMs >= nextExpiryMs) {
+                nextExpiryMs = Long.MAX_VALUE
+                requests.removeAll { request ->
+                    if (request.expiresAt <= nowMs) expired.add(request)
+                    else nextExpiryMs = minOf(nextExpiryMs, request.expiresAt)
+                    request.expiresAt <= nowMs
+                }
+                if (expired.isNotEmpty()) return null
+            }
 
-    private fun reserveSlot(nowNanos: Long) {
-        accounts.forEach { rateWindows.getValue(it.accountName).addLast(nowNanos) }
-        inFlight.incrementAndGet()
+            val now = System.nanoTime()
+            val wait = if (inFlight.get() >= processingConcurrency) Long.MAX_VALUE else rateWaitNanos(now)
+            if (wait > 0) {
+                changed.awaitNanos(minOf(wait, TimeUnit.MILLISECONDS.toNanos(nextExpiryMs - nowMs)))
+                continue
+            }
+            val request = requests.removeFirst()
+            if (!request.markDispatched()) continue
+            starts.addLast(now)
+            inFlight.incrementAndGet()
+            queueWait.record(now - request.enqueuedAtNanos, TimeUnit.NANOSECONDS)
+            return request
+        }
+        return null
     }
 
     private fun releaseSlot() {
@@ -283,7 +258,7 @@ class PayOrderAdmissionQueue(
     }
 
     private fun cancelRequest(request: QueuedRequest, timedOut: Boolean) {
-        lock.withLock {
+        if (request.isPending()) lock.withLock {
             requests.remove(request)
             changed.signal()
         }
@@ -307,15 +282,11 @@ class PayOrderAdmissionQueue(
 
     private fun retryAfterSeconds(): Long = lock.withLock {
         val nowNanos = System.nanoTime()
-        expireRateWindows(nowNanos)
-        val rateWaitNanos = accounts.maxOf { account ->
-            val timestamps = rateWindows.getValue(account.accountName)
-            if (timestamps.size < account.rateLimitPerSec) 0L else
-                (timestamps.first + TimeUnit.SECONDS.toNanos(1) - nowNanos).coerceAtLeast(0)
-        }
         val slotWaitNanos = if (inFlight.get() >= processingConcurrency) TimeUnit.MILLISECONDS.toNanos(processingBudgetMs) else 0L
         val queueWaitNanos = ceil(requests.size * TimeUnit.SECONDS.toNanos(1) / sustainableRatePerSecond).toLong()
-        val earliestRetryNanos = nowNanos + maxOf(settings.retryAfter.toNanos(), rateWaitNanos, slotWaitNanos, queueWaitNanos)
+        val earliestRetryNanos = nowNanos + maxOf(
+            settings.retryAfter.toNanos(), rateWaitNanos(nowNanos), slotWaitNanos, queueWaitNanos,
+        )
         val scheduledRetryNanos = maxOf(earliestRetryNanos, nextRetrySlotNanos)
         nextRetrySlotNanos = scheduledRetryNanos + retrySlotIntervalNanos
         ceil((scheduledRetryNanos - nowNanos).toDouble() / TimeUnit.SECONDS.toNanos(1)).toLong().coerceAtLeast(1)
@@ -337,13 +308,13 @@ class PayOrderAdmissionQueue(
             remaining
         }
         dispatcher.shutdownNow()
-        handoff.shutdown()
+        callWindows.values.forEach { it.close() }
+        permits.shutdownNow()
         pending.forEach { reject(it, "capacity") }
     }
 
     private class QueuedRequest(
-        val deadline: Long,
-        val safetyMarginMs: Long,
+        val expiresAt: Long,
         private val executeAction: () -> Unit,
         private val rejectAction: (Long) -> Unit,
     ) {

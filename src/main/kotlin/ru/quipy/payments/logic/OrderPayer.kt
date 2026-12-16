@@ -1,59 +1,46 @@
 package ru.quipy.payments.logic
 
-import org.slf4j.Logger
+import jakarta.annotation.PreDestroy
 import org.slf4j.LoggerFactory
-import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
-import ru.quipy.common.utils.NamedThreadFactory
-import ru.quipy.core.EventSourcingService
-import ru.quipy.payments.api.PaymentAggregate
-import java.util.*
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Phaser
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 @Service
-class OrderPayer {
-
-    companion object {
-        val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
-        const val PAYMENT_WORKER_COUNT = 128
-    }
-
-    @Autowired
-    private lateinit var paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>
-
-    @Autowired
-    private lateinit var paymentService: PaymentService
-
-    private val paymentExecutor = ThreadPoolExecutor(
-        PAYMENT_WORKER_COUNT,
-        PAYMENT_WORKER_COUNT,
-        0L,
-        TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(PAYMENT_WORKER_COUNT),
-        NamedThreadFactory("payment-submission-executor"),
-        ThreadPoolExecutor.AbortPolicy()
-    )
+class OrderPayer(
+    private val journal: PaymentJournal,
+    private val paymentService: PaymentService,
+) {
+    private val logger = LoggerFactory.getLogger(javaClass)
+    private val payments = Phaser(1)
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long, onFinished: () -> Unit): Long {
         val createdAt = System.currentTimeMillis()
-        paymentExecutor.submit {
-            try {
-                val createdEvent = paymentESService.create {
-                    it.create(
-                        paymentId,
-                        orderId,
-                        amount
-                    )
+        check(payments.register() >= 0) { "Payment processing has stopped" }
+        CompletableFuture.completedFuture(Unit)
+            .thenComposeAsync { journal.create(paymentId, orderId, amount) }
+            .thenCompose { paymentService.submitPaymentRequest(it, createdAt, deadline) }
+            .whenComplete { _, failure ->
+                try {
+                    if (failure != null) logger.error("Payment $paymentId failed for order $orderId", failure)
+                    onFinished()
+                } finally {
+                    payments.arriveAndDeregister()
                 }
-                logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
-
-                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
-            } finally {
-                onFinished()
             }
-        }
         return createdAt
+    }
+
+    @PreDestroy
+    fun close() {
+        val phase = payments.arriveAndDeregister()
+        try {
+            payments.awaitAdvanceInterruptibly(phase, 30, TimeUnit.SECONDS)
+        } catch (_: TimeoutException) {
+            logger.warn("Shutting down with {} unfinished payments", payments.registeredParties)
+        }
     }
 }

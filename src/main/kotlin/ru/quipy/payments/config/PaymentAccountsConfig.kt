@@ -8,22 +8,24 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import ru.quipy.apigateway.ratelimit.PaymentCallAdmission
-import ru.quipy.core.EventSourcingService
-import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
-import java.util.*
 import java.time.Duration
+import java.util.concurrent.ForkJoinPool
 
 
 @Configuration
 @EnableConfigurationProperties(AdaptiveTimeoutSettings::class)
 class PaymentAccountsConfig {
     companion object {
-        private val javaClient = HttpClient.newBuilder().build()
+        private val javaClient = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_2)
+            .executor(ForkJoinPool.commonPool())
+            .connectTimeout(Duration.ofSeconds(5))
+            .build()
         private val mapper = ObjectMapper().registerKotlinModule().registerModules(JavaTimeModule())
     }
 
@@ -60,7 +62,6 @@ class PaymentAccountsConfig {
 
     @Bean
     fun accountAdapters(
-        paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         paymentAccountProperties: List<PaymentAccountProperties>,
         paymentCallAdmission: PaymentCallAdmission,
         @Value("\${payment.retry.max-attempts}") maxAttempts: Int,
@@ -73,7 +74,6 @@ class PaymentAccountsConfig {
         return paymentAccountProperties.map {
             PaymentExternalSystemAdapterImpl(
                 it,
-                paymentService,
                 paymentProviderHostPort,
                 token,
                 paymentCallAdmission,
@@ -83,6 +83,7 @@ class PaymentAccountsConfig {
                 attemptTimeout,
                 responseTimeoutReserve,
                 adaptiveSettings,
+                javaClient,
             )
         }
     }

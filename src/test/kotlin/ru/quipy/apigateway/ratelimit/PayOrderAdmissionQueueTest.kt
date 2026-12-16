@@ -14,12 +14,71 @@ import java.util.concurrent.TimeUnit
 
 class PayOrderAdmissionQueueTest {
     @Test
+    fun `a full batch can start without a worker thread for each payment`() {
+        val account = account(parallelRequests = 20_000, rateLimitPerSec = 1_100, processingTime = Duration.ofSeconds(10))
+        val releases = CopyOnWriteArrayList<() -> Unit>()
+        queue(account, maxQueueSize = 2_000).use { queue ->
+            val deadline = System.currentTimeMillis() + 50_000
+            val results = List(1_000) { i ->
+                queue.submit(deadline) { finish ->
+                    releases.add(finish)
+                    i
+                }
+            }
+            results.forEachIndexed { index, result -> assertEquals(index, awaitResult(result)) }
+            assertEquals(1_000, releases.size)
+            releases.forEach { it() }
+        }
+    }
+
+    @Test
+    fun `a later request with a shorter deadline expires behind a blocked head`() {
+        val account = account(parallelRequests = 1, rateLimitPerSec = 10, processingTime = Duration.ofMillis(50))
+        queue(account).use { queue ->
+            val now = System.currentTimeMillis()
+            lateinit var release: () -> Unit
+            awaitResult(queue.submit(now + 5_000) { finish ->
+                release = finish
+                "first"
+            })
+            val head = queue.submit(now + 5_000) { finish ->
+                finish()
+                "head"
+            }
+            val short = queue.submit<String>(now + 600) { error("must expire") }
+            assertFalse(short.hasResult())
+            assertEquals(429, (awaitResult(short) as ResponseEntity<*>).statusCode.value())
+            assertFalse(head.hasResult())
+            release()
+            assertEquals("head", awaitResult(head))
+        }
+    }
+
+    @Test
+    fun `the slowest account limits admission but each account grants its own permits`() {
+        val fast = account(parallelRequests = 10, rateLimitPerSec = 10, processingTime = Duration.ofMillis(10))
+        val slow = fast.copy(accountName = "slow", rateLimitPerSec = 1)
+        queue(fast, slow).use { queue ->
+            val deadline = System.currentTimeMillis() + 10_000
+            val first = queue.submit(deadline) { finish ->
+                finish()
+                "first"
+            }
+            assertEquals("first", awaitResult(first))
+            val short = queue.submit<String>(System.currentTimeMillis() + 5_000) { error("must be rejected") }
+            assertEquals(429, (awaitResult(short) as ResponseEntity<*>).statusCode.value())
+            assertTrue(queue.awaitCall("slow", deadline).get(1, TimeUnit.SECONDS))
+            assertTrue(queue.awaitCall(fast.accountName, deadline).get(1, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
     fun `rate admission uses the supplied retry estimate`() {
         val queue = queue(account(parallelRequests = 50, rateLimitPerSec = 10, processingTime = Duration.ofMillis(700)))
         try {
             val deadline = System.currentTimeMillis() + 600
-            assertFalse(queue.awaitCall("acc-5", deadline))
-            assertTrue(queue.awaitCall("acc-5", deadline, Duration.ofMillis(490)))
+            assertFalse(queue.awaitCall("acc-5", deadline).get(4, TimeUnit.SECONDS))
+            assertTrue(queue.awaitCall("acc-5", deadline, Duration.ofMillis(490)).get(4, TimeUnit.SECONDS))
         } finally {
             queue.close()
         }
@@ -29,8 +88,8 @@ class PayOrderAdmissionQueueTest {
     fun `calls reserve the account average processing time`() {
         val queue = queue(account(parallelRequests = 50, rateLimitPerSec = 10, processingTime = Duration.ofMillis(700)))
         try {
-            assertFalse(queue.awaitCall("acc-5", System.currentTimeMillis() + 500))
-            assertTrue(queue.awaitCall("acc-5", System.currentTimeMillis() + 1_000))
+            assertFalse(queue.awaitCall("acc-5", System.currentTimeMillis() + 500).get(4, TimeUnit.SECONDS))
+            assertTrue(queue.awaitCall("acc-5", System.currentTimeMillis() + 1_000).get(4, TimeUnit.SECONDS))
         } finally {
             queue.close()
         }
@@ -166,14 +225,38 @@ class PayOrderAdmissionQueueTest {
     }
 
     @Test
+    fun `a pending permit expires before the next rate window`() {
+        val account = account(parallelRequests = 2, rateLimitPerSec = 1, processingTime = Duration.ofMillis(100))
+        queue(account).use { queue ->
+            val first = queue.awaitCall("acc-5", System.currentTimeMillis() + 5_000)
+            assertTrue(first.get(2, TimeUnit.SECONDS))
+            val pending = queue.awaitCall("acc-5", System.currentTimeMillis() + 300)
+            assertFalse(pending.get(2, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun `closing the queue resolves pending permits and rejects new ones`() {
+        val account = account(parallelRequests = 2, rateLimitPerSec = 1, processingTime = Duration.ofMillis(100))
+        val deadline = System.currentTimeMillis() + 10_000
+        val queue = queue(account)
+        val waiting = queue.use {
+            assertTrue(it.awaitCall("acc-5", deadline).get(2, TimeUnit.SECONDS))
+            it.awaitCall("acc-5", deadline)
+        }
+        assertFalse(waiting.get(1, TimeUnit.SECONDS))
+        assertFalse(queue.awaitCall("acc-5", deadline).get(1, TimeUnit.SECONDS))
+    }
+
+    @Test
     fun `actual calls to the same account keep their rolling rate limit`() {
         val firstAccount = account(parallelRequests = 2, rateLimitPerSec = 1, processingTime = Duration.ofMillis(100))
         val queue = queue(firstAccount, firstAccount.copy(accountName = "acc-6"))
         try {
             val deadline = System.currentTimeMillis() + 3_000
             val startedAt = System.nanoTime()
-            assertTrue(queue.awaitCall("acc-6", deadline))
-            assertTrue(queue.awaitCall("acc-6", deadline))
+            assertTrue(queue.awaitCall("acc-6", deadline).get(4, TimeUnit.SECONDS))
+            assertTrue(queue.awaitCall("acc-6", deadline).get(4, TimeUnit.SECONDS))
             assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt) >= 900)
         } finally {
             queue.close()
