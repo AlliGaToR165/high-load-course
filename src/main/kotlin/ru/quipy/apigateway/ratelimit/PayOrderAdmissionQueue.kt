@@ -231,7 +231,7 @@ class PayOrderAdmissionQueue(
                             }
                         }
                         if (selected == null && expired.isEmpty() && !closed.get()) {
-                            changed.awaitNanos(nextDispatchCheckNanos(System.nanoTime()))
+                            awaitDispatch()
                         }
                     }
                 }
@@ -253,15 +253,23 @@ class PayOrderAdmissionQueue(
         return accounts.all { rateWindows.getValue(it.accountName).size < it.rateLimitPerSec }
     }
 
-    private fun nextDispatchCheckNanos(nowNanos: Long): Long {
-        val maxWaitNanos = TimeUnit.MILLISECONDS.toNanos(10)
-        if (requests.isEmpty() || inFlight.get() >= processingConcurrency) return maxWaitNanos
-        val permitNanos = accounts.maxOf { account ->
-            val timestamps = rateWindows.getValue(account.accountName)
-            if (timestamps.size < account.rateLimitPerSec) 0L
-            else timestamps.first() + TimeUnit.SECONDS.toNanos(1) - nowNanos
+    // Enqueue, cancellation, slot release and shutdown signal the condition.
+    // Only a deadline or a rate window can change eligibility without a signal.
+    private fun awaitDispatch() {
+        if (requests.isEmpty()) return changed.await()
+        val untilExpiry = TimeUnit.MILLISECONDS.toNanos(nextExpiryMs - System.currentTimeMillis())
+        val waitNanos = if (inFlight.get() >= processingConcurrency) {
+            untilExpiry
+        } else {
+            minOf(untilExpiry, rateWaitNanos(System.nanoTime()))
         }
-        return permitNanos.coerceIn(1, maxWaitNanos)
+        changed.awaitNanos(waitNanos)
+    }
+
+    private fun rateWaitNanos(nowNanos: Long): Long = accounts.maxOf { account ->
+        val timestamps = rateWindows.getValue(account.accountName)
+        if (timestamps.size < account.rateLimitPerSec) 0L else
+            (timestamps.first() + TimeUnit.SECONDS.toNanos(1) - nowNanos).coerceAtLeast(0)
     }
 
     private fun expireRateWindows(nowNanos: Long) {
@@ -311,14 +319,11 @@ class PayOrderAdmissionQueue(
     private fun retryAfterSeconds(): Long = lock.withLock {
         val nowNanos = System.nanoTime()
         expireRateWindows(nowNanos)
-        val rateWaitNanos = accounts.maxOf { account ->
-            val timestamps = rateWindows.getValue(account.accountName)
-            if (timestamps.size < account.rateLimitPerSec) 0L else
-                (timestamps.first() + TimeUnit.SECONDS.toNanos(1) - nowNanos).coerceAtLeast(0)
-        }
         val slotWaitNanos = if (inFlight.get() >= processingConcurrency) TimeUnit.MILLISECONDS.toNanos(processingBudgetMs) else 0L
         val queueWaitNanos = ceil(requests.size * TimeUnit.SECONDS.toNanos(1) / sustainableRatePerSecond).toLong()
-        val earliestRetryNanos = nowNanos + maxOf(settings.retryAfter.toNanos(), rateWaitNanos, slotWaitNanos, queueWaitNanos)
+        val earliestRetryNanos = nowNanos + maxOf(
+            settings.retryAfter.toNanos(), rateWaitNanos(nowNanos), slotWaitNanos, queueWaitNanos,
+        )
         val scheduledRetryNanos = maxOf(earliestRetryNanos, nextRetrySlotNanos)
         nextRetrySlotNanos = scheduledRetryNanos + retrySlotIntervalNanos
         ceil((scheduledRetryNanos - nowNanos).toDouble() / TimeUnit.SECONDS.toNanos(1)).toLong().coerceAtLeast(1)
