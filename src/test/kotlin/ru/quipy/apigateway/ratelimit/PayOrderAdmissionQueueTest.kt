@@ -55,6 +55,25 @@ class PayOrderAdmissionQueueTest {
     }
 
     @Test
+    fun `the slowest account limits admission but each account grants its own permits`() {
+        val fast = account(parallelRequests = 10, rateLimitPerSec = 10, processingTime = Duration.ofMillis(10))
+        val slow = fast.copy(accountName = "slow", rateLimitPerSec = 1)
+        queue(fast, slow).use { queue ->
+            val deadline = System.currentTimeMillis() + 10_000
+            val first = queue.submit(deadline) { finish ->
+                finish()
+                "first"
+            }
+            assertEquals("first", awaitResult(first))
+            // The multi-account processing budget is 2020 ms, doubled for admission.
+            val short = queue.submit<String>(System.currentTimeMillis() + 5_000) { error("must be rejected") }
+            assertEquals(429, (awaitResult(short) as ResponseEntity<*>).statusCode.value())
+            assertTrue(queue.awaitCall("slow", deadline).get(1, TimeUnit.SECONDS))
+            assertTrue(queue.awaitCall(fast.accountName, deadline).get(1, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
     fun `rate admission uses the supplied retry estimate`() {
         val queue = queue(account(parallelRequests = 50, rateLimitPerSec = 10, processingTime = Duration.ofMillis(700)))
         try {

@@ -4,8 +4,6 @@ import jakarta.annotation.PreDestroy
 import org.springframework.stereotype.Service
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.AggregateRegistry
-import ru.quipy.core.EventSourcingProperties
-import ru.quipy.core.EventSourcingService
 import ru.quipy.database.EventStore
 import ru.quipy.domain.Event
 import ru.quipy.domain.EventRecord
@@ -16,18 +14,20 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** A payment has one owner from creation through the last retry. Only its committed events are replayed. */
+/** Each payment has one sequential chain of commands, from creation through the last retry. */
 @Service
 class PaymentJournal(
     private val store: EventStore,
-    private val registry: AggregateRegistry,
+    registry: AggregateRegistry,
     private val mapper: EventMapper,
-    private val properties: EventSourcingProperties,
 ) : AutoCloseable {
+    private val aggregate = requireNotNull(
+        registry.getStateTransitionInfo<UUID, PaymentAggregate, PaymentAggregateState>(PaymentAggregate::class)
+    ) { "Payment aggregate is not registered" }
     private val writer = Executors.newSingleThreadExecutor(NamedThreadFactory("payment-writer"))
     private var pending: Batch? = null
 
-    private class Batch(val table: String) {
+    private class Batch {
         val records = mutableListOf<EventRecord>()
         val committed = CompletableFuture<Unit>()
     }
@@ -35,9 +35,9 @@ class PaymentJournal(
     // Each admitted payment waits for its commit before submitting another event.
     // The writer detaches a batch under the lock, then performs JDBC outside it.
     @Synchronized
-    private fun append(table: String, record: EventRecord): CompletableFuture<Unit> {
+    private fun append(record: EventRecord): CompletableFuture<Unit> {
         check(!writer.isShutdown) { "Payment journal is closed" }
-        val batch = pending?.takeIf { it.records.size < 256 && it.table == table } ?: Batch(table).also { next ->
+        val batch = pending?.takeIf { it.records.size < 256 } ?: Batch().also { next ->
             writer.execute { flush(next) }
             pending = next
         }
@@ -50,7 +50,7 @@ class PaymentJournal(
             if (pending === batch) pending = null
         }
         try {
-            store.insertEventRecords(batch.table, batch.records)
+            store.insertEventRecords(aggregate.aggregateEventsTableName, batch.records)
             batch.committed.complete(Unit)
         } catch (e: Exception) {
             batch.committed.completeExceptionally(e)
@@ -59,38 +59,30 @@ class PaymentJournal(
 
     fun create(id: UUID, orderId: UUID, amount: Int): CompletableFuture<Payment> {
         val payment = Payment(id, amount)
-        return payment.create(orderId).thenApply { payment }
+        return payment.update { it.create(id, orderId, amount) }.thenApply { payment }
     }
 
     inner class Payment internal constructor(val id: UUID, val amount: Int) {
-        private val history = mutableListOf<EventRecord>()
-        private lateinit var committed: CompletableFuture<Unit>
-
-        // Tiny ES still generates the versions and payloads and applies the domain transitions.
-        private val localStore = object : EventStore by store {
-            override fun findEventRecordsWithAggregateVersionGraterThan(
-                aggregateTableName: String, aggregateId: Any, aggregateVersion: Long,
-            ) = history.filter { it.aggregateVersion > aggregateVersion }
-
-            override fun insertEventRecord(aggregateTableName: String, eventRecord: EventRecord) {
-                committed = append(aggregateTableName, eventRecord).thenApplyAsync {
-                    history.add(eventRecord)
-                    Unit
-                }
-            }
-        }
-        private val service = EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>(
-            PaymentAggregate::class, registry, mapper, properties, localStore,
-        )
-
-        internal fun create(orderId: UUID): CompletableFuture<Unit> {
-            service.create { it.create(id, orderId, amount) }
-            return committed
-        }
+        private val state = aggregate.emptyStateCreator()
+        private var version = 0L
 
         fun update(command: (PaymentAggregateState) -> Event<PaymentAggregate>): CompletableFuture<Unit> {
-            service.update(id, command = command)
-            return committed
+            val event = command(state)
+            val transition = aggregate.getStateTransitionFunction(event.name)
+            event.version = version + 1
+            // Match the record key and version used by Tiny ES for replay.
+            val record = EventRecord(
+                id = "$id-${event.version}",
+                aggregateId = id,
+                aggregateVersion = event.version,
+                eventTitle = event.name,
+                payload = mapper.eventToString(event),
+                sagaContext = event.sagaContext,
+            )
+            return append(record).thenApplyAsync {
+                transition.performTransition(state, event)
+                version = event.version
+            }
         }
     }
 

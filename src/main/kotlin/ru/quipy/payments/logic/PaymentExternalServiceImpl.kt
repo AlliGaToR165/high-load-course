@@ -26,8 +26,6 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
 
-
-// Advice: always treat time as a Duration
 class PaymentExternalSystemAdapterImpl(
     private val properties: PaymentAccountProperties,
     paymentProviderHostPort: String,
@@ -73,6 +71,9 @@ class PaymentExternalSystemAdapterImpl(
     private val metricTags = Tags.of("account", accountName)
     private val deadlineDropped = Metrics.counter("payment_deadline_dropped", metricTags)
     private val providerInFlight = AtomicInteger()
+    private val successTimer = Metrics.timer("payment_attempt_duration", metricTags.and("outcome", "success"))
+    private val timeoutTimer = Metrics.timer("payment_attempt_duration", metricTags.and("outcome", "timeout"))
+    private val errorTimer = Metrics.timer("payment_attempt_duration", metricTags.and("outcome", "error"))
 
     private val retryCounters = (retryableStatuses.map { "http_$it" } + "temporary_error").associateWith { reason ->
         Metrics.counter("payment_retries", metricTags.and("reason", reason))
@@ -103,7 +104,7 @@ class PaymentExternalSystemAdapterImpl(
                 val recorded = payment.update {
                     it.logProcessing(outcome.success, now(), transactionId, reason = outcome.reason)
                 }
-                if (outcome.retryable && number < maxAttempts) {
+                if (outcome.retryReason != null && number < maxAttempts) {
                     recorded.thenCompose { attempt(number + 1, outcome) }
                 } else recorded
             }
@@ -114,26 +115,27 @@ class PaymentExternalSystemAdapterImpl(
     private fun callProvider(
         payment: PaymentJournal.Payment, transactionId: UUID, deadline: Long, previous: Outcome?,
     ): CompletableFuture<Outcome> {
-        val retryDelayMs = previous?.retryDelayMs ?: 0L
-        val providerAttemptTimeout = adaptiveTimeout?.timeout() ?: attemptTimeout
-        val attemptBudget = if (providerAttemptTimeout.isZero) null else providerAttemptTimeout.plus(responseTimeoutReserve)
-        val processingTimeEstimate = attemptBudget ?: if (previous == null) requestAverageProcessingTime else retryProcessingTime
-        val admissionEstimate = if (adaptiveTimeout == null) processingTimeEstimate else {
-            val availableMs = remainingTimeMs(deadline) - retryDelayMs - responseTimeoutReserve.toMillis()
-            if (availableMs <= 0) return dropByDeadline("no time left for provider response")
-            Duration.ofMillis(minOf(processingTimeEstimate.toMillis(), availableMs))
+        val delayMs = previous?.retryDelayMs ?: 0L
+        val timeout = adaptiveTimeout?.timeout() ?: attemptTimeout
+        val availableMs = remainingTimeMs(deadline) - delayMs
+        val estimate = when {
+            timeout.isZero -> if (previous == null) requestAverageProcessingTime else retryProcessingTime
+            adaptiveTimeout == null -> timeout.plus(responseTimeoutReserve)
+            else -> {
+                // An adaptive estimate may shrink to fit the deadline, a fixed timeout must fit in full.
+                val budget = availableMs - responseTimeoutReserve.toMillis()
+                if (budget <= 0) return dropByDeadline("no time left for provider response")
+                minOf(timeout.plus(responseTimeoutReserve), Duration.ofMillis(budget))
+            }
         }
-        if (retryDelayMs >= remainingTimeMs(deadline) - admissionEstimate.toMillis()) {
-            return dropByDeadline("before external request")
-        }
+        if (availableMs <= estimate.toMillis()) return dropByDeadline("before external request")
 
-        val ready = if (retryDelayMs == 0L) CompletableFuture.completedFuture(Unit) else
-            CompletableFuture.supplyAsync({ Unit }, CompletableFuture.delayedExecutor(retryDelayMs, TimeUnit.MILLISECONDS))
-        return ready.thenCompose {
-            paymentCallAdmission.awaitCall(accountName, deadline, admissionEstimate)
-        }.thenComposeAsync { allowed ->
-            if (!allowed) dropByDeadline("waiting for account rate permit")
-            else send(payment, transactionId, deadline, previous?.retryReason, providerAttemptTimeout)
+        fun permit() = paymentCallAdmission.awaitCall(accountName, deadline, estimate)
+        val admission = if (delayMs == 0L) permit() else
+            CompletableFuture<Unit>().completeOnTimeout(Unit, delayMs, TimeUnit.MILLISECONDS).thenCompose { permit() }
+        return admission.thenComposeAsync { allowed ->
+            if (allowed) send(payment, transactionId, deadline, previous?.retryReason, timeout)
+            else dropByDeadline("waiting for account rate permit")
         }
     }
 
@@ -181,11 +183,12 @@ class PaymentExternalSystemAdapterImpl(
             val observedMs = if (outcome.providerTimedOut) minOf(elapsedMs, providerTimeoutMs) else elapsedMs
             adaptiveTimeout?.observe(observedMs, outcome.censored)
         }
-        Metrics.timer("payment_attempt_duration", metricTags.and("outcome", when {
-            outcome.success -> "success"
-            outcome.censored -> "timeout"
-            else -> "error"
-        })).record(elapsedNanos, TimeUnit.NANOSECONDS)
+        val timer = when {
+            outcome.success -> successTimer
+            outcome.censored -> timeoutTimer
+            else -> errorTimer
+        }
+        timer.record(elapsedNanos, TimeUnit.NANOSECONDS)
     }
 
     private fun readOutcome(response: HttpResponse<String>): Outcome {
@@ -198,18 +201,21 @@ class PaymentExternalSystemAdapterImpl(
         if (code !in 200..299) {
             val confirmedTimeout = code == HttpStatus.REQUEST_TIMEOUT.value() &&
                 body?.let { !it.result && it.message == "Timeout" } == true
+            val retryable = code in retryableStatuses && (code != HttpStatus.REQUEST_TIMEOUT.value() || confirmedTimeout)
             return Outcome(
-                retryable = code in retryableStatuses &&
-                    (code != HttpStatus.REQUEST_TIMEOUT.value() || confirmedTimeout),
                 reason = "HTTP $code: ${body?.message ?: HttpStatus.resolve(code)?.reasonPhrase.orEmpty()}",
                 retryDelayMs = retryAfterMillis(response.headers().firstValue("Retry-After").orElse(null)) ?: 0,
-                retryReason = "http_$code",
+                retryReason = if (retryable) "http_$code" else null,
                 censored = confirmedTimeout,
                 providerTimedOut = confirmedTimeout,
             )
         }
         if (body == null) return Outcome(reason = "Invalid payment provider response")
-        return Outcome(success = body.result, retryable = !body.result && body.message == "Temporary error", reason = body.message, retryReason = "temporary_error")
+        return Outcome(
+            success = body.result,
+            reason = body.message,
+            retryReason = if (!body.result && body.message == "Temporary error") "temporary_error" else null,
+        )
     }
 
     private fun retryAfterMillis(value: String?): Long? {
@@ -242,7 +248,6 @@ class PaymentExternalSystemAdapterImpl(
 
     private data class Outcome(
         val success: Boolean = false,
-        val retryable: Boolean = false,
         val reason: String? = null,
         val retryDelayMs: Long = 0,
         val retryReason: String? = null,

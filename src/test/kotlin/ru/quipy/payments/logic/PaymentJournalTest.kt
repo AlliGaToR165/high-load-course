@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test
 import org.mockito.Mockito
 import ru.quipy.core.BasicAggregateRegistry
 import ru.quipy.core.EventSourcingProperties
+import ru.quipy.core.EventSourcingService
 import ru.quipy.database.EventStore
 import ru.quipy.domain.EventRecord
 import ru.quipy.mapper.JsonEventMapper
@@ -51,9 +52,16 @@ class PaymentJournalTest {
                 entered.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
                 null
+            } else if (call.method.name == "findEventRecordsWithAggregateVersionGraterThan") {
+                val id = call.getArgument<UUID>(1)
+                val version = call.getArgument<Long>(2)
+                batches.flatten().filter { it.aggregateId == id && it.aggregateVersion > version }
             } else Mockito.RETURNS_DEFAULTS.answer(call)
         }
-        PaymentJournal(store, registry, mapper, properties).use { journal ->
+        val reader = EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>(
+            PaymentAggregate::class, registry, mapper, properties, store,
+        )
+        PaymentJournal(store, registry, mapper).use { journal ->
             fun create() = journal.create(UUID.randomUUID(), UUID.randomUUID(), 100)
             val first = create()
             try {
@@ -69,12 +77,16 @@ class PaymentJournalTest {
                 val b = third.get(5, TimeUnit.SECONDS)
                 assertEquals(listOf(a.id, b.id), batches[1].map { it.aggregateId })
                 for (payment in listOf(a, b)) {
-                    payment.update { it.logSubmission(true, UUID.randomUUID(), now(), Duration.ZERO) }.get(5, TimeUnit.SECONDS)
+                    val transactionId = UUID.randomUUID()
+                    payment.update { it.logSubmission(true, transactionId, now(), Duration.ZERO) }.get(5, TimeUnit.SECONDS)
                     val records = batches.flatten().filter { it.aggregateId == payment.id }
                     assertEquals(listOf(1L, 2L), records.map { it.aggregateVersion })
+                    assertEquals(listOf("${payment.id}-1", "${payment.id}-2"), records.map { it.id })
+                    val restored = requireNotNull(reader.getState(payment.id))
+                    assertEquals(payment.id, restored.getId())
+                    assertEquals(setOf(transactionId), restored.submissions.keys)
                     val submitted = mapper.toEvent(records.last().payload, PaymentSubmittedEvent::class) as PaymentSubmittedEvent
-                    val created = mapper.toEvent(records.first().payload, PaymentCreatedEvent::class) as PaymentCreatedEvent
-                    assertEquals(created.orderId, submitted.orderId)
+                    assertEquals(restored.orderId, submitted.orderId)
                 }
             } finally {
                 release.countDown()

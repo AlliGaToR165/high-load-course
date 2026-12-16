@@ -16,7 +16,6 @@ import ru.quipy.apigateway.ratelimit.PaymentCallAdmission
 import ru.quipy.apigateway.ratelimit.PayOrderAdmissionQueue
 import ru.quipy.apigateway.ratelimit.PayOrderAdmissionProperties
 import ru.quipy.core.BasicAggregateRegistry
-import ru.quipy.core.EventSourcingProperties
 import ru.quipy.database.EventStore
 import ru.quipy.domain.EventRecord
 import ru.quipy.mapper.JsonEventMapper
@@ -445,13 +444,7 @@ class PaymentExternalSystemAdapterTest {
                 else -> Mockito.RETURNS_DEFAULTS.answer(invocation)
             }
         }
-        private val journal = PaymentJournal(
-            store, registry, mapper,
-            Mockito.mock(EventSourcingProperties::class.java).apply {
-                Mockito.`when`(snapshotFrequency).thenReturn(100)
-                Mockito.`when`(spinLockMaxAttempts).thenReturn(3)
-            },
-        )
+        private val journal = PaymentJournal(store, registry, mapper)
         private val payment = journal.create(paymentId, UUID.randomUUID(), 100).get(5, TimeUnit.SECONDS)
 
         private val adapter = PaymentExternalSystemAdapterImpl(
