@@ -1,6 +1,5 @@
 package ru.quipy.apigateway.ratelimit
 
-import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -56,23 +55,23 @@ class PayOrderAdmissionQueueTest {
     }
 
     @Test
-    fun `rate admission uses the supplied retry estimate`() = runBlocking {
+    fun `rate admission uses the supplied retry estimate`() {
         val queue = queue(account(parallelRequests = 50, rateLimitPerSec = 10, processingTime = Duration.ofMillis(700)))
         try {
             val deadline = System.currentTimeMillis() + 600
-            assertFalse(queue.awaitCall("acc-5", deadline))
-            assertTrue(queue.awaitCall("acc-5", deadline, Duration.ofMillis(490)))
+            assertFalse(queue.awaitCall("acc-5", deadline).get(4, TimeUnit.SECONDS))
+            assertTrue(queue.awaitCall("acc-5", deadline, Duration.ofMillis(490)).get(4, TimeUnit.SECONDS))
         } finally {
             queue.close()
         }
     }
 
     @Test
-    fun `calls reserve the account average processing time`() = runBlocking {
+    fun `calls reserve the account average processing time`() {
         val queue = queue(account(parallelRequests = 50, rateLimitPerSec = 10, processingTime = Duration.ofMillis(700)))
         try {
-            assertFalse(queue.awaitCall("acc-5", System.currentTimeMillis() + 500))
-            assertTrue(queue.awaitCall("acc-5", System.currentTimeMillis() + 1_000))
+            assertFalse(queue.awaitCall("acc-5", System.currentTimeMillis() + 500).get(4, TimeUnit.SECONDS))
+            assertTrue(queue.awaitCall("acc-5", System.currentTimeMillis() + 1_000).get(4, TimeUnit.SECONDS))
         } finally {
             queue.close()
         }
@@ -208,14 +207,38 @@ class PayOrderAdmissionQueueTest {
     }
 
     @Test
-    fun `actual calls to the same account keep their rolling rate limit`() = runBlocking {
+    fun `a pending permit expires before the next rate window`() {
+        val account = account(parallelRequests = 2, rateLimitPerSec = 1, processingTime = Duration.ofMillis(100))
+        queue(account).use { queue ->
+            val first = queue.awaitCall("acc-5", System.currentTimeMillis() + 5_000)
+            assertTrue(first.get(2, TimeUnit.SECONDS))
+            val pending = queue.awaitCall("acc-5", System.currentTimeMillis() + 300)
+            assertFalse(pending.get(2, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun `closing the queue resolves pending permits and rejects new ones`() {
+        val account = account(parallelRequests = 2, rateLimitPerSec = 1, processingTime = Duration.ofMillis(100))
+        val deadline = System.currentTimeMillis() + 10_000
+        val queue = queue(account)
+        val waiting = queue.use {
+            assertTrue(it.awaitCall("acc-5", deadline).get(2, TimeUnit.SECONDS))
+            it.awaitCall("acc-5", deadline)
+        }
+        assertFalse(waiting.get(1, TimeUnit.SECONDS))
+        assertFalse(queue.awaitCall("acc-5", deadline).get(1, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `actual calls to the same account keep their rolling rate limit`() {
         val firstAccount = account(parallelRequests = 2, rateLimitPerSec = 1, processingTime = Duration.ofMillis(100))
         val queue = queue(firstAccount, firstAccount.copy(accountName = "acc-6"))
         try {
             val deadline = System.currentTimeMillis() + 3_000
             val startedAt = System.nanoTime()
-            assertTrue(queue.awaitCall("acc-6", deadline))
-            assertTrue(queue.awaitCall("acc-6", deadline))
+            assertTrue(queue.awaitCall("acc-6", deadline).get(4, TimeUnit.SECONDS))
+            assertTrue(queue.awaitCall("acc-6", deadline).get(4, TimeUnit.SECONDS))
             assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt) >= 900)
         } finally {
             queue.close()

@@ -2,9 +2,6 @@ package ru.quipy.payments.logic
 
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.async
-import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito
@@ -33,7 +30,7 @@ class PaymentJournalTest {
     }
 
     @Test
-    fun `concurrent appends wait for commit and keep independent histories`() = runBlocking {
+    fun `concurrent appends wait for commit and keep independent histories`() {
         val registry = BasicAggregateRegistry().apply {
             register<UUID, PaymentAggregate, PaymentAggregateState>(PaymentAggregate::class, PaymentAggregateState::class) {
                 registerStateTransition(PaymentCreatedEvent::class, PaymentAggregateState::paymentCreatedApply)
@@ -57,24 +54,22 @@ class PaymentJournalTest {
             } else Mockito.RETURNS_DEFAULTS.answer(call)
         }
         PaymentJournal(store, registry, mapper, properties).use { journal ->
-            fun create() = async(start = CoroutineStart.UNDISPATCHED) {
-                journal.create(UUID.randomUUID(), UUID.randomUUID(), 100)
-            }
+            fun create() = journal.create(UUID.randomUUID(), UUID.randomUUID(), 100)
             val first = create()
             try {
                 assertTrue(entered.await(5, TimeUnit.SECONDS))
                 val second = create()
                 val third = create()
-                assertFalse(first.isCompleted)
-                assertFalse(second.isCompleted)
-                assertFalse(third.isCompleted)
+                assertFalse(first.isDone)
+                assertFalse(second.isDone)
+                assertFalse(third.isDone)
                 release.countDown()
-                first.await()
-                val a = second.await()
-                val b = third.await()
+                first.get(5, TimeUnit.SECONDS)
+                val a = second.get(5, TimeUnit.SECONDS)
+                val b = third.get(5, TimeUnit.SECONDS)
                 assertEquals(listOf(a.id, b.id), batches[1].map { it.aggregateId })
                 for (payment in listOf(a, b)) {
-                    payment.update { it.logSubmission(true, UUID.randomUUID(), now(), Duration.ZERO) }
+                    payment.update { it.logSubmission(true, UUID.randomUUID(), now(), Duration.ZERO) }.get(5, TimeUnit.SECONDS)
                     val records = batches.flatten().filter { it.aggregateId == payment.id }
                     assertEquals(listOf(1L, 2L), records.map { it.aggregateVersion })
                     val submitted = mapper.toEvent(records.last().payload, PaymentSubmittedEvent::class) as PaymentSubmittedEvent

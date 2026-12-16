@@ -5,11 +5,6 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.Metrics
 import io.micrometer.core.instrument.Tags
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.future.await
-import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import org.springframework.http.HttpStatus
 import org.springframework.web.util.UriComponentsBuilder
@@ -23,9 +18,12 @@ import java.time.Duration
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
-import java.util.*
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
 
 
@@ -51,6 +49,7 @@ class PaymentExternalSystemAdapterImpl(
     }
 
     init {
+        require(maxAttempts > 0) { "At least one payment attempt is required" }
         require(!attemptTimeout.isNegative) { "Attempt timeout must not be negative" }
         require(responseTimeoutReserve.toMillis() > 0) { "Response timeout reserve must be positive" }
         require(attemptTimeout.isZero || attemptTimeout.toMillis() > 0) { "Attempt timeout must be at least one millisecond" }
@@ -89,33 +88,32 @@ class PaymentExternalSystemAdapterImpl(
         }
     }
 
-    override suspend fun performPaymentAsync(payment: PaymentJournal.Payment, paymentStartedAt: Long, deadline: Long) {
-        var previous: Outcome? = null
-        repeat(maxAttempts) {
+    override fun performPaymentAsync(
+        payment: PaymentJournal.Payment, paymentStartedAt: Long, deadline: Long,
+    ): CompletableFuture<Unit> {
+        fun attempt(number: Int, previous: Outcome?): CompletableFuture<Unit> {
             val transactionId = UUID.randomUUID()
-            // The test service expects a submission and a result even for a rejected attempt.
-            payment.update {
+            // Persist each submission and its result before deciding whether to retry.
+            return payment.update {
                 val started = now()
                 it.logSubmission(true, transactionId, started, Duration.ofMillis(started - paymentStartedAt))
+            }.thenCompose {
+                callProvider(payment, transactionId, deadline, previous)
+            }.thenCompose { outcome ->
+                val recorded = payment.update {
+                    it.logProcessing(outcome.success, now(), transactionId, reason = outcome.reason)
+                }
+                if (outcome.retryable && number < maxAttempts) {
+                    recorded.thenCompose { attempt(number + 1, outcome) }
+                } else recorded
             }
-
-            val outcome = callProvider(payment.id, transactionId, payment.amount, deadline, previous)
-
-            payment.update {
-                it.logProcessing(outcome.success, now(), transactionId, reason = outcome.reason)
-            }
-            if (!outcome.retryable) return
-            previous = outcome
         }
+        return attempt(1, null)
     }
 
-    private suspend fun callProvider(
-        paymentId: UUID,
-        transactionId: UUID,
-        amount: Int,
-        deadline: Long,
-        previous: Outcome?,
-    ): Outcome {
+    private fun callProvider(
+        payment: PaymentJournal.Payment, transactionId: UUID, deadline: Long, previous: Outcome?,
+    ): CompletableFuture<Outcome> {
         val retryDelayMs = previous?.retryDelayMs ?: 0L
         val providerAttemptTimeout = adaptiveTimeout?.timeout() ?: attemptTimeout
         val attemptBudget = if (providerAttemptTimeout.isZero) null else providerAttemptTimeout.plus(responseTimeoutReserve)
@@ -125,43 +123,59 @@ class PaymentExternalSystemAdapterImpl(
             if (availableMs <= 0) return dropByDeadline("no time left for provider response")
             Duration.ofMillis(minOf(processingTimeEstimate.toMillis(), availableMs))
         }
-        if (!waitForRetry(retryDelayMs, deadline, admissionEstimate)) {
+        if (retryDelayMs >= remainingTimeMs(deadline) - admissionEstimate.toMillis()) {
             return dropByDeadline("before external request")
         }
-        if (!paymentCallAdmission.awaitCall(accountName, deadline, admissionEstimate)) {
-            return dropByDeadline("waiting for account rate permit")
+
+        val ready = if (retryDelayMs == 0L) CompletableFuture.completedFuture(Unit) else
+            CompletableFuture.supplyAsync({ Unit }, CompletableFuture.delayedExecutor(retryDelayMs, TimeUnit.MILLISECONDS))
+        return ready.thenCompose {
+            paymentCallAdmission.awaitCall(accountName, deadline, admissionEstimate)
+        }.thenComposeAsync { allowed ->
+            if (!allowed) dropByDeadline("waiting for account rate permit")
+            else send(payment, transactionId, deadline, previous?.retryReason, providerAttemptTimeout)
         }
+    }
 
-        currentCoroutineContext().ensureActive()
+    private fun send(
+        payment: PaymentJournal.Payment, transactionId: UUID, deadline: Long, retryReason: String?, timeout: Duration,
+    ): CompletableFuture<Outcome> {
         val remainingMs = remainingTimeMs(deadline)
-        if (remainingMs <= 0) return dropByDeadline("before external request")
-
-        val callTimeoutMs = minOf(remainingMs, attemptBudget?.toMillis() ?: remainingMs)
-        val providerTimeoutMs = if (attemptBudget == null) callTimeoutMs else
-            minOf(providerAttemptTimeout.toMillis(), callTimeoutMs - responseTimeoutReserve.toMillis())
+        val reserveMs = if (timeout.isZero) 0L else responseTimeoutReserve.toMillis()
+        val providerTimeoutMs = if (timeout.isZero) remainingMs else minOf(timeout.toMillis(), remainingMs - reserveMs)
         if (providerTimeoutMs <= 0) return dropByDeadline("no time left for provider response")
 
-        val uri = endpoint.expand(serviceName, token, accountName, transactionId, paymentId, amount, Duration.ofMillis(providerTimeoutMs)).toUri()
-        val request = HttpRequest.newBuilder(uri)
-            .POST(HttpRequest.BodyPublishers.noBody())
-            .build()
-
-        val requestStartedAt = System.nanoTime()
+        val uri = endpoint.expand(
+            serviceName, token, accountName, transactionId, payment.id, payment.amount, Duration.ofMillis(providerTimeoutMs),
+        ).toUri()
+        val request = HttpRequest.newBuilder(uri).POST(HttpRequest.BodyPublishers.noBody()).build()
+        retryReason?.let { retryCounters.getValue(it).increment() }
+        val started = System.nanoTime()
+        val exchange = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
         providerInFlight.incrementAndGet()
-        val outcome = try {
-            previous?.retryReason?.let { retryCounters.getValue(it).increment() }
-            // await suspends the payment. Cancellation also cancels the HTTP exchange.
-            val response = withTimeoutOrNull(callTimeoutMs) {
-                client.sendAsync(request, HttpResponse.BodyHandlers.ofString()).await()
-            } ?: throw HttpTimeoutException("Payment deadline exceeded")
-            readOutcome(response)
-        } catch (exception: IOException) {
-            Outcome(reason = "Unknown payment outcome: ${exception.javaClass.simpleName}", censored = exception is HttpTimeoutException)
-        } finally {
-            providerInFlight.decrementAndGet()
-        }
+        // Apply the deadline to the entire response, including the body. Keep the original future cancellable.
+        return exchange.copy().orTimeout(providerTimeoutMs + reserveMs, TimeUnit.MILLISECONDS)
+            .handle { response, failure ->
+                providerInFlight.decrementAndGet()
+                val cause = if (failure is CompletionException) failure.cause else failure
+                val outcome = when (cause) {
+                    null -> readOutcome(response)
+                    is TimeoutException -> {
+                        exchange.cancel(true)
+                        Outcome(reason = "Unknown payment outcome: HttpTimeoutException", censored = true)
+                    }
+                    is IOException -> Outcome(
+                        reason = "Unknown payment outcome: ${cause.javaClass.simpleName}",
+                        censored = cause is HttpTimeoutException,
+                    )
+                    else -> throw cause
+                }
+                recordAttempt(outcome, System.nanoTime() - started, providerTimeoutMs)
+                outcome
+            }
+    }
 
-        val elapsedNanos = System.nanoTime() - requestStartedAt
+    private fun recordAttempt(outcome: Outcome, elapsedNanos: Long, providerTimeoutMs: Long) {
         val elapsedMs = TimeUnit.NANOSECONDS.toMillis(elapsedNanos).coerceAtLeast(1)
         if (outcome.success || outcome.censored) {
             val observedMs = if (outcome.providerTimedOut) minOf(elapsedMs, providerTimeoutMs) else elapsedMs
@@ -172,8 +186,6 @@ class PaymentExternalSystemAdapterImpl(
             outcome.censored -> "timeout"
             else -> "error"
         })).record(elapsedNanos, TimeUnit.NANOSECONDS)
-
-        return outcome
     }
 
     private fun readOutcome(response: HttpResponse<String>): Outcome {
@@ -217,16 +229,9 @@ class PaymentExternalSystemAdapterImpl(
 
     private fun remainingTimeMs(deadline: Long): Long = deadline - now()
 
-    private suspend fun waitForRetry(delayMs: Long, deadline: Long, processingTimeEstimate: Duration): Boolean {
-        val availableMs = deadline - now() - processingTimeEstimate.toMillis()
-        if (availableMs <= 0 || delayMs >= availableMs) return false
-        delay(delayMs)
-        return deadline - now() > processingTimeEstimate.toMillis()
-    }
-
-    private fun dropByDeadline(reason: String): Outcome {
+    private fun dropByDeadline(reason: String): CompletableFuture<Outcome> {
         deadlineDropped.increment()
-        return Outcome(reason = "Deadline would be missed: $reason")
+        return CompletableFuture.completedFuture(Outcome(reason = "Deadline would be missed: $reason"))
     }
 
     override fun price() = properties.price

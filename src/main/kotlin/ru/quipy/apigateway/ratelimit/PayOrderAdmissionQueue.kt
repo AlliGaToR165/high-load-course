@@ -2,10 +2,6 @@ package ru.quipy.apigateway.ratelimit
 
 import io.micrometer.core.instrument.Metrics
 import jakarta.annotation.PreDestroy
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
 import org.springframework.boot.context.properties.ConfigurationProperties
 import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Configuration
@@ -17,6 +13,7 @@ import org.springframework.web.context.request.async.DeferredResult
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.payments.logic.PaymentAccountProperties
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -43,7 +40,7 @@ interface PayOrderRequestQueue {
 }
 
 interface PaymentCallAdmission {
-    suspend fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration? = null): Boolean
+    fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration? = null): CompletableFuture<Boolean>
 }
 
 @Component
@@ -72,6 +69,7 @@ class PayOrderAdmissionQueue(
         sustainableRatePerSecond * processingBudgetMs / 1_000 * settings.processingConcurrencyFactor
     ).toInt().coerceIn(1, providerConcurrency)
     private val rateWindows = accounts.associate { it.accountName to ArrayDeque<Long>() }
+    private val permits = Executors.newSingleThreadScheduledExecutor(NamedThreadFactory("payment-permits"))
     private val actualCallWindows = accounts.associate { it.accountName to CallWindow(it.rateLimitPerSec) }
     private val retrySlotIntervalNanos = ceil(TimeUnit.SECONDS.toNanos(1) / sustainableRatePerSecond).toLong().coerceAtLeast(1)
     private val lock = ReentrantLock()
@@ -148,35 +146,55 @@ class PayOrderAdmissionQueue(
         return result
     }
 
-    override suspend fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration?): Boolean {
-        val account = accountsByName.getValue(accountName)
-        val processingTime = processingTimeEstimate ?: account.averageProcessingTime
-        val latestStart = deadline - processingTime.toMillis()
+    override fun awaitCall(
+        accountName: String, deadline: Long, processingTimeEstimate: Duration?,
+    ): CompletableFuture<Boolean> {
+        val estimate = processingTimeEstimate ?: accountsByName.getValue(accountName).averageProcessingTime
+        val latestStart = deadline - estimate.toMillis()
         val remaining = latestStart - System.currentTimeMillis()
-        if (remaining <= 0 || closed.get()) return false
-        return withTimeoutOrNull(remaining) {
-            actualCallWindows.getValue(accountName).acquire(latestStart)
-        } ?: false
+        if (remaining <= 0 || closed.get()) return CompletableFuture.completedFuture(false)
+        val window = actualCallWindows.getValue(accountName)
+        val permit = CompletableFuture<Boolean>().completeOnTimeout(false, remaining, TimeUnit.MILLISECONDS)
+        window.enqueue(permit)
+        return permit
     }
 
-    // Only the first waiter sets a timer. Other callers suspend in FIFO order, including retries.
+    // One scheduled wake-up per account. Re-check the clock after pauses to avoid a burst of overdue calls.
     private inner class CallWindow(rate: Int) {
-        private val mutex = Mutex()
+        private val waiting = ArrayDeque<CompletableFuture<Boolean>>()
         // Reserve 4% of the quota, split between scheduler pauses and transport jitter.
         private val credit = rate / 50
         private val intervalNanos = ceil(TimeUnit.SECONDS.toNanos(1).toDouble() / (rate - 2 * credit)).toLong()
         private val creditNanos = intervalNanos * credit
         private var nextStart = System.nanoTime()
 
-        suspend fun acquire(latestStart: Long): Boolean = mutex.withLock {
-            var now = System.nanoTime()
-            while (nextStart > now) {
-                delay(TimeUnit.NANOSECONDS.toMillis(nextStart - now).coerceAtLeast(1))
-                now = System.nanoTime()
+        @Synchronized
+        fun enqueue(permit: CompletableFuture<Boolean>) {
+            if (closed.get()) {
+                permit.complete(false)
+                return
             }
-            if (closed.get() || System.currentTimeMillis() >= latestStart) return false
-            nextStart = maxOf(nextStart, now - creditNanos) + intervalNanos
-            true
+            waiting.addLast(permit)
+            if (waiting.size == 1) permits.execute(::grant)
+        }
+
+        @Synchronized
+        private fun grant() {
+            while (waiting.isNotEmpty() && !closed.get()) {
+                val now = System.nanoTime()
+                if (nextStart > now) {
+                    permits.schedule(::grant, nextStart - now, TimeUnit.NANOSECONDS)
+                    return
+                }
+                if (waiting.removeFirst().complete(true)) {
+                    nextStart = maxOf(nextStart, now - creditNanos) + intervalNanos
+                }
+            }
+        }
+
+        @Synchronized
+        fun close() {
+            while (waiting.isNotEmpty()) waiting.removeFirst().complete(false)
         }
     }
 
@@ -236,7 +254,7 @@ class PayOrderAdmissionQueue(
                     }
                 }
                 expired.forEach { reject(it, "deadline") }
-                // The action only looks up the order and launches its coroutine, outside the queue lock.
+                // The action only looks up the order and starts its payment, outside the queue lock.
                 selected?.execute()
             }
         } catch (_: InterruptedException) {
@@ -345,6 +363,8 @@ class PayOrderAdmissionQueue(
             remaining
         }
         dispatcher.shutdownNow()
+        actualCallWindows.values.forEach { it.close() }
+        permits.shutdownNow()
         pending.forEach { reject(it, "capacity") }
     }
 

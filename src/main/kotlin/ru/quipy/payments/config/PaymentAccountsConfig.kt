@@ -3,8 +3,6 @@ package ru.quipy.payments.config
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.asExecutor
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean
@@ -15,8 +13,8 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
-import java.util.*
 import java.time.Duration
+import java.util.concurrent.ForkJoinPool
 
 
 @Configuration
@@ -25,7 +23,8 @@ class PaymentAccountsConfig {
     companion object {
         // Reuse the h2c connection negotiated during account discovery.
         private val javaClient = HttpClient.newBuilder()
-            .executor(Dispatchers.Default.asExecutor())
+            .version(HttpClient.Version.HTTP_2)
+            .executor(ForkJoinPool.commonPool())
             .connectTimeout(Duration.ofSeconds(5))
             .build()
         private val mapper = ObjectMapper().registerKotlinModule().registerModules(JavaTimeModule())

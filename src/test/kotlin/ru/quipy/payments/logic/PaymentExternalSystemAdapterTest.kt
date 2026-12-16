@@ -1,7 +1,6 @@
 package ru.quipy.payments.logic
 
 import com.sun.net.httpserver.HttpServer
-import kotlinx.coroutines.runBlocking
 import io.micrometer.core.instrument.Metrics
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -30,7 +29,9 @@ import java.time.Duration
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -220,7 +221,8 @@ class PaymentExternalSystemAdapterTest {
     @Test
     fun `failure to persist a successful payment does not cause another charge`() = Fixture().use { f ->
         f.failProcessingWrite = true
-        assertThrows(IllegalStateException::class.java) { f.pay() }
+        val failure = assertThrows(ExecutionException::class.java) { f.pay() }
+        assertInstanceOf(IllegalStateException::class.java, failure.cause)
         assertEquals(1, f.requests.size)
     }
 
@@ -450,18 +452,22 @@ class PaymentExternalSystemAdapterTest {
                 Mockito.`when`(spinLockMaxAttempts).thenReturn(3)
             },
         )
-        private val payment = runBlocking { journal.create(paymentId, UUID.randomUUID(), 100) }
+        private val payment = journal.create(paymentId, UUID.randomUUID(), 100).get(5, TimeUnit.SECONDS)
 
         private val adapter = PaymentExternalSystemAdapterImpl(
             account,
             "127.0.0.1:${server.address.port}",
             "test-token",
             object : PaymentCallAdmission {
-                override suspend fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration?): Boolean {
+                override fun awaitCall(accountName: String, deadline: Long, processingTimeEstimate: Duration?): CompletableFuture<Boolean> {
                     processingTimeEstimates.add(processingTimeEstimate)
-                    val allowed = allowPermit(++permits) && (admission?.awaitCall(accountName, deadline, processingTimeEstimate) ?: true)
-                    if (allowed) permitTimes.add(System.nanoTime())
-                    return allowed
+                    if (!allowPermit(++permits)) return CompletableFuture.completedFuture(false)
+                    val permit = admission?.awaitCall(accountName, deadline, processingTimeEstimate)
+                        ?: CompletableFuture.completedFuture(true)
+                    return permit.thenApply { allowed ->
+                        if (allowed) permitTimes.add(System.nanoTime())
+                        allowed
+                    }
                 }
             },
             maxAttempts,
@@ -472,9 +478,9 @@ class PaymentExternalSystemAdapterTest {
             adaptiveSettings,
         )
 
-        fun pay(budgetMs: Long = 3_500) = runBlocking {
+        fun pay(budgetMs: Long = 3_500) {
             val startedAt = now()
-            adapter.performPaymentAsync(payment, startedAt, startedAt + budgetMs)
+            adapter.performPaymentAsync(payment, startedAt, startedAt + budgetMs).get(6, TimeUnit.SECONDS)
         }
 
         override fun close() {

@@ -17,7 +17,6 @@
 
 	<properties>
         <kotlin.version>2.2.0</kotlin.version>
-        <kotlinx-coroutines-core.version>1.9.0</kotlinx-coroutines-core.version>
         <tiny.es.version>2.7.5</tiny.es.version>
         <resilience4jVersion>2.2.0</resilience4jVersion>
         <json-datatype.version>2.9.8</json-datatype.version>
@@ -29,15 +28,6 @@
             <groupId>io.github.resilience4j</groupId>
             <artifactId>resilience4j-ratelimiter</artifactId>
             <version>${resilience4jVersion}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.jetbrains.kotlinx</groupId>
-            <artifactId>kotlinx-coroutines-core</artifactId>
-            <version>${kotlinx-coroutines-core.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.jetbrains.kotlinx</groupId>
-            <artifactId>kotlinx-coroutines-reactor</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
